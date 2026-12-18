@@ -32,6 +32,15 @@ yarn-error.log*
 
 # env files (can opt-in for committing if needed)
 .env*
+# ...but the example files are safe to commit and are needed as documentation.
+!.env.example
+!**/.env.example
+
+# express backend
+/server/node_modules
+/server/dist
+# Prisma Client is generated from server/prisma/schema.prisma
+/server/src/generated
 
 # vercel
 .vercel

@@ -1,0 +1,49 @@
+name: ai-phone-receptionist
+
+# Local development infrastructure.
+# Used by the backend from Phase 2 onward. Values can be overridden with shell
+# environment variables or a root `.env` file (do not put PORT in that file,
+# because Next.js also reads it). The defaults below are for local development
+# only and must never be used in production.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: ai-receptionist-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-receptionist}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-receptionist_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-ai_receptionist}
+    ports:
+      # 5433 on the host: a native PostgreSQL service often owns 5432 on
+      # Windows. Override with POSTGRES_PORT if 5433 is taken too.
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: ai-receptionist-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres_data:
+  redis_data:
