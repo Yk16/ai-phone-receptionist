@@ -1,0 +1,405 @@
+// ===========================================================================
+// AI Phone Receptionist - database schema
+// ===========================================================================
+// Design notes:
+//
+// * Every tenant-scoped table carries a `businessId`. The product must support
+//   multiple businesses, so uniqueness is always scoped per business
+//   (e.g. the same email/phone can exist in two different businesses).
+// * Timestamps are stored as `timestamptz` (UTC in Postgres). Local business
+//   time is kept in `Business.timezone` (default Asia/Kolkata); services
+//   convert local slots to UTC before writing appointments.
+// * Money is stored as integer paise (never Float) to avoid rounding bugs.
+// * Overlapping active appointments are additionally blocked by a PostgreSQL
+//   exclusion constraint added in a hand-written migration.
+// ===========================================================================
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  ADMIN
+  RECEPTIONIST
+}
+
+enum AppointmentStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+  RESCHEDULED
+}
+
+enum CallChannel {
+  BROWSER
+  PHONE
+  WHATSAPP
+}
+
+enum CallStatus {
+  INITIATED
+  IN_PROGRESS
+  COMPLETED
+  FAILED
+  ABANDONED
+}
+
+enum MessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+  TOOL
+}
+
+enum Sentiment {
+  POSITIVE
+  NEUTRAL
+  NEGATIVE
+}
+
+enum HandoffStatus {
+  PENDING
+  ASSIGNED
+  RESOLVED
+  CANCELLED
+}
+
+enum HandoffPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum NotificationType {
+  HANDOFF_REQUEST
+  APPOINTMENT_CREATED
+  APPOINTMENT_CANCELLED
+  APPOINTMENT_RESCHEDULED
+  CALL_COMPLETED
+  SYSTEM
+}
+
+enum CalendarProvider {
+  GOOGLE
+}
+
+// ---------------------------------------------------------------------------
+// Tenant root
+// ---------------------------------------------------------------------------
+
+model Business {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  email       String?
+  phone       String?
+  address     String?
+  timezone    String   @default("Asia/Kolkata")
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(3)
+
+  settings             BusinessSettings?
+  businessHours        BusinessHour[]
+  users                User[]
+  customers            Customer[]
+  services             Service[]
+  faqs                 Faq[]
+  appointments         Appointment[]
+  callSessions         CallSession[]
+  handoffRequests      HandoffRequest[]
+  calendarIntegrations CalendarIntegration[]
+  auditLogs            AuditLog[]
+
+  @@index([isActive])
+}
+
+model BusinessSettings {
+  id                   String   @id @default(cuid())
+  businessId           String   @unique
+  appointmentDuration  Int      @default(30) // minutes per default slot
+  bufferMinutes        Int      @default(0) // gap between appointments
+  maxAdvanceDays       Int      @default(30) // how far ahead bookings are allowed
+  greetingMessage      String?
+  afterHoursMessage    String?
+  voiceSettings        Json     @default("{}")
+  aiSettings           Json     @default("{}")
+  notificationSettings Json     @default("{}")
+  createdAt            DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime @updatedAt @db.Timestamptz(3)
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+}
+
+/// One row per weekday (0 = Sunday ... 6 = Saturday).
+/// Normalised instead of JSON so availability queries stay simple and typed.
+model BusinessHour {
+  id         String   @id @default(cuid())
+  businessId String
+  dayOfWeek  Int
+  openTime   String   @default("09:00")
+  closeTime  String   @default("18:00")
+  isClosed   Boolean  @default(false)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @db.Timestamptz(3)
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@unique([businessId, dayOfWeek])
+}
+
+// ---------------------------------------------------------------------------
+// People
+// ---------------------------------------------------------------------------
+
+model User {
+  id           String    @id @default(cuid())
+  businessId   String
+  name         String
+  email        String
+  passwordHash String
+  role         UserRole  @default(RECEPTIONIST)
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime? @db.Timestamptz(3)
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime  @updatedAt @db.Timestamptz(3)
+
+  business               Business        @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  assignedHandoffRequests HandoffRequest[] @relation("HandoffAssignedUser")
+  notifications          Notification[]
+  auditLogs              AuditLog[]
+
+  @@unique([businessId, email])
+  @@index([businessId, role])
+}
+
+model Customer {
+  id         String   @id @default(cuid())
+  businessId String
+  name       String
+  phone      String?
+  email      String?
+  notes      String?
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @db.Timestamptz(3)
+
+  business        Business         @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  appointments    Appointment[]
+  callSessions    CallSession[]
+  handoffRequests HandoffRequest[]
+
+  // Postgres allows multiple NULLs in a unique constraint, so browser-only
+  // callers without a phone number are fine.
+  @@unique([businessId, phone])
+  @@index([businessId, name])
+}
+
+// ---------------------------------------------------------------------------
+// Catalogue / knowledge base
+// ---------------------------------------------------------------------------
+
+model Service {
+  id              String   @id @default(cuid())
+  businessId      String
+  name            String
+  description     String?
+  durationMinutes Int      @default(30)
+  priceInPaise    Int?
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  business     Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  appointments Appointment[]
+
+  @@unique([businessId, name])
+  @@index([businessId, isActive])
+}
+
+/// FAQs the AI receptionist may answer from. Kept in the database so answers
+/// are editable without redeploying the prompt.
+model Faq {
+  id         String   @id @default(cuid())
+  businessId String
+  question   String
+  answer     String
+  category   String?
+  sortOrder  Int      @default(0)
+  isActive   Boolean  @default(true)
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @db.Timestamptz(3)
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@index([businessId, isActive, sortOrder])
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling
+// ---------------------------------------------------------------------------
+
+model Appointment {
+  id                      String            @id @default(cuid())
+  businessId              String
+  customerId              String
+  serviceId               String?
+  title                   String
+  description             String?
+  startTime               DateTime          @db.Timestamptz(3)
+  endTime                 DateTime          @db.Timestamptz(3)
+  status                  AppointmentStatus @default(PENDING)
+  externalCalendarEventId String?
+  createdAt               DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt               DateTime          @updatedAt @db.Timestamptz(3)
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Restrict)
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  service  Service? @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+
+  @@index([businessId, startTime])
+  @@index([customerId, startTime])
+  @@index([businessId, status])
+  @@index([serviceId])
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+model CallSession {
+  id              String      @id @default(cuid())
+  businessId      String
+  customerId      String?
+  sessionId       String      @unique // LiveKit/WebRTC room or browser session id
+  channel         CallChannel @default(BROWSER)
+  status          CallStatus  @default(INITIATED)
+  startedAt       DateTime    @default(now()) @db.Timestamptz(3)
+  endedAt         DateTime?   @db.Timestamptz(3)
+  durationSeconds Int?
+  summary         String?
+  sentiment       Sentiment?
+  metadata        Json        @default("{}")
+  createdAt       DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime    @updatedAt @db.Timestamptz(3)
+
+  business        Business          @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  customer        Customer?         @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  messages        ConversationMessage[]
+  handoffRequests HandoffRequest[]
+
+  @@index([businessId, startedAt])
+  @@index([businessId, status])
+  @@index([customerId])
+}
+
+model ConversationMessage {
+  id            String      @id @default(cuid())
+  callSessionId String
+  role          MessageRole
+  content       String
+  timestamp     DateTime    @default(now()) @db.Timestamptz(3)
+  metadata      Json        @default("{}")
+
+  callSession CallSession @relation(fields: [callSessionId], references: [id], onDelete: Cascade)
+
+  @@index([callSessionId, timestamp])
+}
+
+// ---------------------------------------------------------------------------
+// Human handoff + notifications
+// ---------------------------------------------------------------------------
+
+model HandoffRequest {
+  id             String          @id @default(cuid())
+  businessId     String
+  callSessionId  String
+  customerId     String?
+  assignedUserId String?
+  reason         String
+  notes          String?
+  status         HandoffStatus   @default(PENDING)
+  priority       HandoffPriority @default(NORMAL)
+  resolvedAt     DateTime?       @db.Timestamptz(3)
+  createdAt      DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt      DateTime        @updatedAt @db.Timestamptz(3)
+
+  business     Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  callSession  CallSession  @relation(fields: [callSessionId], references: [id], onDelete: Cascade)
+  customer     Customer?    @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  assignedUser User?        @relation("HandoffAssignedUser", fields: [assignedUserId], references: [id], onDelete: SetNull)
+
+  @@index([businessId, status, createdAt])
+  @@index([callSessionId])
+  @@index([assignedUserId])
+}
+
+model Notification {
+  id        String           @id @default(cuid())
+  userId    String
+  type      NotificationType
+  title     String
+  message   String
+  isRead    Boolean          @default(false)
+  metadata  Json             @default("{}")
+  createdAt DateTime         @default(now()) @db.Timestamptz(3)
+  readAt    DateTime?        @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Integrations + audit trail
+// ---------------------------------------------------------------------------
+
+model CalendarIntegration {
+  id                   String           @id @default(cuid())
+  businessId           String
+  provider             CalendarProvider
+  accountEmail         String
+  calendarId           String?
+  encryptedAccessToken String
+  encryptedRefreshToken String?
+  tokenExpiresAt       DateTime?        @db.Timestamptz(3)
+  isActive             Boolean          @default(true)
+  createdAt            DateTime         @default(now()) @db.Timestamptz(3)
+  updatedAt            DateTime         @updatedAt @db.Timestamptz(3)
+
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+
+  @@unique([businessId, provider, accountEmail])
+  @@index([businessId, isActive])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  businessId String?
+  userId     String?
+  action     String
+  entityType String
+  entityId   String?
+  metadata   Json     @default("{}")
+  ipAddress  String?
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  business Business? @relation(fields: [businessId], references: [id], onDelete: SetNull)
+  user     User?     @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([userId, createdAt])
+  @@index([businessId, createdAt])
+}
