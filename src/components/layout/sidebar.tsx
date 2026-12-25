@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
+  Bot,
   CalendarDays,
   Headphones,
   LayoutDashboard,
@@ -16,6 +17,7 @@ import { cn } from "@/lib/cn";
 
 const navigation = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { href: "/receptionist", label: "Receptionist", icon: Bot },
   { href: "/appointments", label: "Appointments", icon: CalendarDays },
   { href: "/customers", label: "Customers", icon: Users },
   { href: "/calls", label: "Calls", icon: PhoneCall },

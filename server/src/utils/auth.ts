@@ -12,6 +12,14 @@ export interface AccessTokenPayload {
   type: "access";
 }
 
+export interface VoiceTokenPayload {
+  sub: string;
+  businessId: string;
+  role: UserRole;
+  email: string;
+  type: "voice";
+}
+
 export interface RefreshTokenPayload {
   sub: string;
   businessId: string;
@@ -47,6 +55,15 @@ export function signRefreshToken(
 
 export function verifyAccessToken(token: string): AccessTokenPayload {
   return jwt.verify(token, env.jwtAccessSecret) as AccessTokenPayload;
+}
+
+export function signVoiceToken(payload: Omit<VoiceTokenPayload, "type">): string {
+  const options: SignOptions = { expiresIn: "5m" as SignOptions["expiresIn"] };
+  return jwt.sign({ ...payload, type: "voice" }, env.jwtAccessSecret, options);
+}
+
+export function verifyVoiceToken(token: string): VoiceTokenPayload {
+  return jwt.verify(token, env.jwtAccessSecret) as VoiceTokenPayload;
 }
 
 export function verifyRefreshToken(token: string): RefreshTokenPayload {

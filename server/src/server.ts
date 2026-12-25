@@ -1,114 +1,92 @@
-import { createServer } from "node:http";
-import { app } from "./app.js";
+﻿import type { Server } from "node:http";
+import { createApp } from "./app.js";
 import { connectDatabase, disconnectDatabase } from "./config/database.js";
 import { env } from "./config/env.js";
 import { logger } from "./utils/logger.js";
-
-const SHUTDOWN_TIMEOUT_MS = 10_000;
-
-const server = createServer(app);
-
-server.on("error", (error) => {
-  logger.fatal({ err: error }, "Failed to start HTTP server");
-  process.exit(1);
-});
+import { attachVoiceWebSocket } from "./voice/wsVoice.js";
 
 /**
- * Connect to the database before accepting traffic. Failing fast here is
- * deliberate: an API that answers requests while its database is unreachable
- * only produces confusing 500s.
+ * Server entrypoint.
+ *
+ * This file is intentionally thin: it wires the app to the network and owns
+ * process lifecycle (startup and graceful shutdown). Keeping this separate
+ * from `app.ts` also makes the app easy to test without opening a real port.
  */
-async function startServer(): Promise<void> {
+const app = createApp();
+let server: Server | undefined;
+
+async function start(): Promise<void> {
   await connectDatabase();
 
-  server.listen(env.port, env.host, () => {
+  server = app.listen(env.port, env.host, () => {
     logger.info(
       {
-        url: `http://localhost:${env.port}`,
         host: env.host,
-        environment: env.nodeEnv,
-        corsOrigins: env.corsOrigins,
+        port: env.port,
+        nodeEnv: env.nodeEnv,
+        baseUrl: `http://${env.host === "0.0.0.0" ? "localhost" : env.host}:${env.port}`,
       },
-      "AI Receptionist API started",
+      "API server listening",
     );
   });
+
+  // Phase 5: browser voice WebSocket (auth via cookie/JWT).
+  attachVoiceWebSocket(server);
 }
 
-void startServer().catch((error: unknown) => {
-  logger.fatal({ err: error }, "Failed to start the application");
-  process.exit(1);
-});
+async function shutdown(signal: NodeJS.Signals): Promise<void> {
+  logger.info({ signal }, "Shutdown signal received");
 
-/**
- * Graceful shutdown:
- * 1. Stop accepting new connections.
- * 2. Let in-flight requests finish (closeIdleConnections closes keep-alive
- *    sockets that are not handling a request).
- * 3. Close the database pool.
- * 4. Force-exit if something hangs for longer than SHUTDOWN_TIMEOUT_MS.
- */
-let isShuttingDown = false;
-
-function shutdown(signal: NodeJS.Signals | string, exitCode = 0): void {
-  if (isShuttingDown) {
-    return;
+  // If the server never started, just exit cleanly.
+  if (!server) {
+    await disconnectDatabase().catch(() => undefined);
+    process.exit(0);
   }
 
-  isShuttingDown = true;
-  logger.info({ signal }, "Shutting down gracefully...");
-
-  const forceExitTimer = setTimeout(() => {
-    logger.error(
-      { timeoutMs: SHUTDOWN_TIMEOUT_MS },
-      "Graceful shutdown timed out; forcing exit",
-    );
-    server.closeAllConnections();
+  // Stop accepting new connections, then wait for in-flight requests to finish.
+  // forceExit is a safety net so a stuck connection cannot hang the process.
+  const forceExit = setTimeout(() => {
+    logger.error("Graceful shutdown timed out; forcing exit");
     process.exit(1);
-  }, SHUTDOWN_TIMEOUT_MS);
-
-  // The timer must not keep the process alive on its own.
-  forceExitTimer.unref();
-
-  server.closeIdleConnections();
+  }, 10_000);
+  forceExit.unref();
 
   server.close((error) => {
-    if (error) {
-      clearTimeout(forceExitTimer);
-      logger.error({ err: error }, "Error while closing the HTTP server");
-      process.exit(1);
-    }
+    void (async () => {
+      if (error) {
+        logger.error({ err: error }, "Error while closing HTTP server");
+        process.exit(1);
+      }
 
-    logger.info("HTTP server closed");
+      try {
+        await disconnectDatabase();
+      } catch (dbError) {
+        logger.error({ err: dbError }, "Error while disconnecting database");
+        process.exit(1);
+      }
 
-    void disconnectDatabase()
-      .catch((disconnectError: unknown) => {
-        logger.error(
-          { err: disconnectError },
-          "Error while disconnecting the database",
-        );
-      })
-      .finally(() => {
-        clearTimeout(forceExitTimer);
-        logger.info("Shutdown complete. Goodbye.");
-        process.exit(exitCode);
-      });
+      logger.info("HTTP server closed cleanly");
+      process.exit(0);
+    })();
   });
 }
 
-process.on("SIGINT", () => {
-  shutdown("SIGINT");
-});
-
-process.on("SIGTERM", () => {
-  shutdown("SIGTERM");
-});
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
 
 process.on("unhandledRejection", (reason) => {
-  logger.error({ err: reason }, "Unhandled promise rejection");
-  shutdown("unhandledRejection", 1);
+  // A rejected promise that nobody awaited is a bug; log it loudly.
+  logger.fatal({ err: reason }, "Unhandled promise rejection");
+  process.exit(1);
 });
 
 process.on("uncaughtException", (error) => {
-  logger.fatal({ err: error }, "Uncaught exception; shutting down");
-  shutdown("uncaughtException", 1);
+  // The process may be in an undefined state after this; safest is to exit.
+  logger.fatal({ err: error }, "Uncaught exception");
+  process.exit(1);
+});
+
+void start().catch((error) => {
+  logger.fatal({ err: error }, "Failed to start server");
+  process.exit(1);
 });

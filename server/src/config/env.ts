@@ -40,6 +40,16 @@ const envSchema = z.object({
   JWT_ACCESS_EXPIRES_IN: z.string().default("15m"),
   JWT_REFRESH_EXPIRES_IN: z.string().default("7d"),
   AUTH_COOKIE_SECURE: z.enum(["true", "false"]).default("false"),
+
+  // Phase 5: voice / AI receptionist runtime
+  OLLAMA_BASE_URL: z.string().url().default("http://127.0.0.1:11434"),
+  OLLAMA_MODEL: z.string().min(1).default("qwen3.5:2b"),
+  VOICE_SYSTEM_PROMPT: z.string().optional(),
+  // Optional LiveKit (browser WebRTC transport). Leave empty to use the built-in
+  // browser voice pipeline over WebSocket.
+  LIVEKIT_URL: z.string().optional().default(""),
+  LIVEKIT_API_KEY: z.string().optional().default(""),
+  LIVEKIT_API_SECRET: z.string().optional().default(""),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -79,6 +89,12 @@ export const env = {
   jwtAccessExpiresIn: raw.JWT_ACCESS_EXPIRES_IN,
   jwtRefreshExpiresIn: raw.JWT_REFRESH_EXPIRES_IN,
   authCookieSecure: raw.AUTH_COOKIE_SECURE === "true",
+  ollamaBaseUrl: raw.OLLAMA_BASE_URL.replace(/\/+$/, ""),
+  ollamaModel: raw.OLLAMA_MODEL,
+  voiceSystemPrompt: raw.VOICE_SYSTEM_PROMPT?.trim() || "",
+  livekitUrl: raw.LIVEKIT_URL?.trim() || "",
+  livekitApiKey: raw.LIVEKIT_API_KEY?.trim() || "",
+  livekitApiSecret: raw.LIVEKIT_API_SECRET?.trim() || "",
 } as const;
 
 export type Env = typeof env;
