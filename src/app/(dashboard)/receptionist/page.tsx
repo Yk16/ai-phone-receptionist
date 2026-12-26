@@ -10,7 +10,8 @@ import { useVoiceCall } from "@/components/voice/voice-call-provider";
 
 export default function ReceptionistPage() {
   const {
-    connected,
+    connected, handsFree, toggleHandsFree, clearError,
+    reviewEnabled, toggleReview, reviewClip,
     busyStatus,
     messages,
     error,
@@ -28,6 +29,19 @@ export default function ReceptionistPage() {
 
   const [input, setInput] = useState("");
   const listRef = useRef<HTMLDivElement | null>(null);
+  const preview = useRef<HTMLAudioElement | null>(null);
+  const canReview = connected && !handsFree && !isRecording && !!reviewClip;
+
+  useEffect(() => {
+    const audio = preview.current;
+    if (!audio || !reviewClip || !canReview) return;
+    const url = URL.createObjectURL(reviewClip);
+    audio.src = url;
+    return () => {
+      audio.pause();
+      URL.revokeObjectURL(url);
+    };
+  }, [reviewClip, canReview]);
 
   useEffect(() => { listRef.current?.scrollTo({ top: listRef.current.scrollHeight }); }, [messages]);
 
@@ -51,7 +65,7 @@ export default function ReceptionistPage() {
             <div>
               <CardTitle>Live conversation</CardTitle>
               <CardDescription>
-                Status: <span className={cn("font-medium", connected ? "text-emerald-600" : "text-slate-500")}>{connected ? busyStatus : "disconnected"}</span>
+                Status: <span className={cn("font-medium", connected ? "text-emerald-600" : "text-slate-500")}>{connected || busyStatus === "connecting" ? busyStatus : "disconnected"}</span>
                 {callId ? <span className="ml-2 text-slate-400">Call: {callId.slice(0, 8)}</span> : null}
               </CardDescription>
             </div>
@@ -64,7 +78,7 @@ export default function ReceptionistPage() {
             </div>
           </CardHeader>
           <CardContent className="space-y-4">
-            {error ? <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</div> : null}
+            {error ? <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{error} <button onClick={clearError} className="underline">Dismiss</button></div> : null}
 
             <div ref={listRef} className="h-[360px] space-y-3 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50 p-4">
               {messages.length === 0 ? (
@@ -89,11 +103,11 @@ export default function ReceptionistPage() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 placeholder={connected ? "Type a message..." : "Start a call to chat"}
-                disabled={!connected || isRecording}
+                disabled={!connected || isRecording || busyStatus === "recording"}
                 onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); onSend(); } }}
               />
-              <Button onClick={onSend} disabled={!connected || !input.trim() || isRecording || busyStatus === "thinking"}><Send className="size-4" /></Button>
-              {!isRecording ? (
+              <Button onClick={onSend} disabled={!connected || !input.trim() || isRecording || busyStatus === "recording"}><Send className="size-4" /></Button>
+              {handsFree ? null : !isRecording ? (
                 <Button
                   variant="secondary"
                   onClick={() => void startRecording()}
@@ -113,8 +127,23 @@ export default function ReceptionistPage() {
                 </>
               )}
             </div>
-            <p className="text-xs text-slate-400">
-              {isRecording
+            {connected && <div className="flex flex-wrap items-center gap-3">
+              <Button variant="secondary" disabled={isRecording} aria-pressed={handsFree} onClick={toggleHandsFree}>
+                <Mic className="mr-2 size-4" />{handsFree ? "Stop hands-free" : "Enable hands-free"}
+              </Button>
+              <span className="text-xs text-slate-600" role="status">{busyStatus}</span>
+            </div>}
+            {connected && <div className="space-y-2 text-xs text-slate-600">
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={reviewEnabled} disabled={busyStatus === "recording"}
+                  onChange={event => toggleReview(event.target.checked)} />
+                Keep the latest hands-free clip in this tab for review
+              </label>
+              {reviewEnabled && <p>Stop hands-free to listen. Uncheck or end the call to clear the clip.</p>}
+              {canReview && <audio controls ref={preview} aria-label="Last hands-free microphone clip" />}
+            </div>}
+            <p className="text-xs text-slate-500">
+              {handsFree ? "Your microphone stays active across dashboard pages. Pause to send, or speak to interrupt. Use headphones to reduce echo." : isRecording
                 ? "Recording... click “Stop & send” when you finish speaking (auto-stops at 60s)."
                 : "Voice uses your microphone, sends your recording for local STT (Faster-Whisper), replies via Ollama, and plays local TTS (Kokoro) when available."}
             </p>

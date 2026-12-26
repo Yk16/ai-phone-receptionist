@@ -48,3 +48,11 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Generated browser voice assets and temporary call audio
+/public/voice-assets/
+/server/tmp/
+
+# Python bytecode and caches
+__pycache__/
+*.pyc

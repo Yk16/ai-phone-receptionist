@@ -1,6 +1,7 @@
 ﻿"use client";
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { listen, Playback } from "./hands-free";
 import { api } from "@/lib/api";
 
 export type VoiceMsg = { role: "assistant" | "user" | "system"; text: string };
@@ -13,6 +14,7 @@ type ServerEvent =
   | { type: "status"; status: string }
   | { type: "error"; message: string }
   | { type: "ended"; summary?: string | null }
+  | { type: "interrupted" }
   | { type: "pong" };
 
 export type VoiceStatusInfo = {
@@ -23,6 +25,11 @@ export type VoiceStatusInfo = {
 } | null;
 
 type VoiceCallContextValue = {
+  reviewEnabled: boolean;
+  toggleReview: (enabled: boolean) => void;
+  reviewClip: Blob | null;
+  handsFree: boolean;
+  toggleHandsFree: () => void;
   connected: boolean;
   busyStatus: string;
   messages: VoiceMsg[];
@@ -121,15 +128,6 @@ function encodeWav(samples: Int16Array, sampleRate: number): ArrayBuffer {
   return buffer;
 }
 
-function playBase64Wav(base64: string) {
-  const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-  const blob = new Blob([bytes], { type: "audio/wav" });
-  const url = URL.createObjectURL(blob);
-  const audio = new Audio(url);
-  audio.onended = () => URL.revokeObjectURL(url);
-  void audio.play().catch(() => undefined);
-}
-
 export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
   const [connected, setConnected] = useState(false);
   const [busyStatus, setBusyStatus] = useState<string>("idle");
@@ -148,7 +146,67 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
   const recordIntervalRef = useRef<number | null>(null);
   const discardRecordingRef = useRef(false);
   const resolveStopRef = useRef<((blob: Blob | null) => void) | null>(null);
-  const manualCloseRef = useRef(false);
+  const [handsFree, setHandsFree] = useState(false);
+  const [reviewClip, setReviewClip] = useState<Blob | null>(null);
+  const [reviewEnabled, setReviewEnabled] = useState(false);
+  const review = useRef(false);
+  const toggleReview = useCallback((enabled: boolean) => {
+    review.current = enabled;
+    setReviewEnabled(enabled);
+    setReviewClip(null);
+  }, []);
+  const [loadingMic, setLoadingMic] = useState(false);
+  const [detecting, setDetecting] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const auto = useRef<AbortController | null>(null);
+  const sequence = useRef(0);
+  const muted = useRef(0);
+  const [player] = useState(() => new Playback(setPlaying,
+    () => setError("Playback blocked. Allow audio in the browser or read the transcript.")));
+
+  const interrupt = useCallback(() => {
+    player.stop();
+    const ws = wsRef.current;
+    if (ws?.readyState === WebSocket.OPEN) {
+      muted.current++;
+      ws.send(JSON.stringify({ type: "interrupt" }));
+    }
+  }, [player]);
+
+  const stopListening = useCallback(() => {
+    auto.current?.abort();
+    auto.current = null;
+    setHandsFree(false);
+    setLoadingMic(false);
+    setDetecting(false);
+  }, []);
+
+  const toggleHandsFree = useCallback(() => {
+    if (auto.current) return stopListening();
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || mediaRecorderRef.current) return;
+    const controller = new AbortController();
+    auto.current = controller;
+    setHandsFree(true);
+    setError(null);
+    setLoadingMic(true);
+    const fail = (message: string) => {
+      if (controller.signal.aborted) return;
+      stopListening();
+      setBusyStatus("idle");
+      setError(message);
+    };
+    void listen(ws, controller.signal, () => ++sequence.current, active => {
+      if (active) interrupt();
+      setDetecting(active);
+    }, fail, {
+      playbackActive: () => player.echoRisk(),
+      reviewEnabled: () => review.current,
+      onReview: samples => setReviewClip(new Blob([encodeWav(samples, 16000)], { type: "audio/wav" })),
+    }).then(() => {
+      if (!controller.signal.aborted) setLoadingMic(false);
+    }).catch(e => fail("Hands-free unavailable. Check mic permissions or type. " + e.message));
+  }, [interrupt, player, stopListening]);
 
   useEffect(() => {
     api.get<{ mode?: string; ollama?: { ok: boolean; model: string; error?: string }; stt?: { provider?: string }; tts?: { provider?: string } }>("/voice/status")
@@ -164,6 +222,8 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
       try { mediaRecorderRef.current.stop(); } catch {}
     }
+    resolveStopRef.current?.(null);
+    resolveStopRef.current = null;
     mediaRecorderRef.current = null;
     if (mediaStreamRef.current) {
       mediaStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -177,13 +237,15 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
   const connect = useCallback(() => {
     if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) return;
     setError(null);
-    manualCloseRef.current = false;
+    muted.current = 0;
+    setBusyStatus("connecting");
     const ws = new WebSocket(wsUrl());
     wsRef.current = ws;
     ws.onopen = () => {
       ws.send(JSON.stringify({ type: "start" }));
     };
     ws.onmessage = (ev) => {
+      if (wsRef.current !== ws) return;
       let msg: ServerEvent;
       try { msg = JSON.parse(String(ev.data)) as ServerEvent; } catch { return; }
       if (msg.type === "ready") {
@@ -194,30 +256,43 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
       } else if (msg.type === "assistant_text") {
         append({ role: "assistant", text: msg.text });
       } else if (msg.type === "user_text") {
+        setError(null);
         append({ role: "user", text: msg.text });
       } else if (msg.type === "assistant_audio") {
-        playBase64Wav(msg.audioBase64);
+        if (!muted.current) player.push(msg.audioBase64);
+      } else if (msg.type === "interrupted") {
+        muted.current = Math.max(0, muted.current - 1);
       } else if (msg.type === "status") {
-        setBusyStatus(msg.status);
+        if (msg.status === "tts_unavailable") setError("Voice output unavailable. Read the transcript or check Kokoro.");
+        else if (msg.status === "checking_availability") setBusyStatus("Checking availability");
+        else setBusyStatus(msg.status);
       } else if (msg.type === "error") {
+        setBusyStatus("idle");
         setError(msg.message);
-        append({ role: "system", text: `Error: ${msg.message}` });
       } else if (msg.type === "ended") {
         setConnected(false);
         setBusyStatus("ended");
         append({ role: "system", text: msg.summary ? `Call ended. Summary: ${msg.summary}` : "Call ended." });
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (event) => {
+      if (wsRef.current !== ws) return;
+      toggleReview(false);
+      stopListening();
+      cleanupRecording();
+      player.stop();
+      if (!event.wasClean) setError("Call disconnected. Check the API and sign in again before restarting.");
       setConnected(false);
       setBusyStatus((s) => (s === "ended" ? s : "idle"));
       if (wsRef.current === ws) wsRef.current = null;
     };
     ws.onerror = () => { setError("WebSocket connection failed. Is the backend running?"); };
-  }, [append]);
+  }, [append, cleanupRecording, player, stopListening, toggleReview]);
 
   const disconnect = useCallback(() => {
-    manualCloseRef.current = true;
+    toggleReview(false);
+    stopListening();
+    player.stop();
     cleanupRecording();
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -227,19 +302,22 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
     wsRef.current = null;
     setConnected(false);
     setBusyStatus("ended");
-  }, [cleanupRecording]);
+  }, [cleanupRecording, player, stopListening, toggleReview]);
 
   const sendText = useCallback((text: string) => {
     const content = text.trim();
     if (!content || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    interrupt();
     wsRef.current.send(JSON.stringify({ type: "user_text", text: content }));
-  }, []);
+  }, [interrupt]);
 
   const sendRecordedBlob = useCallback(async (blob: Blob) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
     try {
       setBusyStatus("processing");
+      const socket = wsRef.current;
       const b64 = await blobToWavBase64(blob);
+      if (socket !== wsRef.current) return;
       if (!b64) throw new Error("Recorded audio was empty");
       wsRef.current.send(JSON.stringify({ type: "audio", data: b64, mime: "audio/wav" }));
     } catch (e) {
@@ -250,19 +328,26 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
 
   const startRecording = useCallback(async () => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    if (isRecording) return;
+    if (isRecording || auto.current) return;
+    const socket = wsRef.current;
     setError(null);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (socket !== wsRef.current || auto.current || mediaStreamRef.current) {
+        stream.getTracks().forEach(track => track.stop());
+        return;
+      }
+      interrupt();
+      mediaStreamRef.current = stream;
       const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm";
       const recorder = new MediaRecorder(stream, { mimeType: mime });
-      mediaStreamRef.current = stream;
       mediaRecorderRef.current = recorder;
       recordChunksRef.current = [];
       discardRecordingRef.current = false;
 
-      recorder.ondataavailable = (e) => { if (e.data.size > 0) recordChunksRef.current.push(e.data); };
+      recorder.ondataavailable = (e) => { if (mediaRecorderRef.current === recorder && e.data.size > 0) recordChunksRef.current.push(e.data); };
       recorder.onstop = () => {
+        if (mediaRecorderRef.current !== recorder) return;
         const shouldDiscard = discardRecordingRef.current;
         const blob = shouldDiscard ? null : new Blob(recordChunksRef.current, { type: mime });
         recordChunksRef.current = [];
@@ -275,6 +360,7 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
         const resolver = resolveStopRef.current;
         resolveStopRef.current = null;
         if (resolver) resolver(blob);
+        else if (blob?.size) void sendRecordedBlob(blob);
       };
 
       recorder.start(250);
@@ -295,7 +381,7 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
       setError(e instanceof Error ? e.message : "Microphone permission/error");
       setBusyStatus("idle");
     }
-  }, [cleanupRecording, isRecording]);
+  }, [cleanupRecording, isRecording, interrupt, sendRecordedBlob]);
 
   const stopRecordingAndSend = useCallback(async () => {
     const recorder = mediaRecorderRef.current;
@@ -330,7 +416,8 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
   // Clean up only when provider unmounts (leaving dashboard), not on page navigation.
   useEffect(() => {
     return () => {
-      manualCloseRef.current = true;
+      stopListening();
+      player.stop();
       cleanupRecording();
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -339,11 +426,15 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
       try { ws?.close(); } catch {}
       wsRef.current = null;
     };
-  }, [cleanupRecording]);
+  }, [cleanupRecording, player, stopListening]);
 
   const value = useMemo<VoiceCallContextValue>(() => ({
+    reviewEnabled, toggleReview, reviewClip,
     connected,
-    busyStatus,
+    handsFree,
+    toggleHandsFree,
+    busyStatus: loadingMic ? "starting microphone" : detecting || isRecording ? "recording" : playing ? "speaking" :
+      handsFree && busyStatus === "idle" ? "listening" : busyStatus,
     messages,
     error,
     callId,
@@ -357,7 +448,7 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
     stopRecordingAndSend,
     cancelRecording,
     clearError,
-  }), [connected, busyStatus, messages, error, callId, voiceStatus, isRecording, recordSeconds, connect, disconnect, sendText, startRecording, stopRecordingAndSend, cancelRecording, clearError]);
+  }), [reviewEnabled, toggleReview, reviewClip, connected, handsFree, toggleHandsFree, detecting, playing, loadingMic, busyStatus, messages, error, callId, voiceStatus, isRecording, recordSeconds, connect, disconnect, sendText, startRecording, stopRecordingAndSend, cancelRecording, clearError]);
 
   return <VoiceCallContext.Provider value={value}>{children}</VoiceCallContext.Provider>;
 }

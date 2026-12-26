@@ -5,6 +5,25 @@ export interface ChatMessage {
   content: string;
 }
 
+let loading: Promise<void> | undefined;
+let lastLoad = 0;
+
+export async function warmOllama() {
+  if (loading) return loading;
+  if (Date.now() - lastLoad < 5 * 60_000) return;
+  loading = fetch(`${env.ollamaBaseUrl}/api/chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(30_000),
+    body: JSON.stringify({ model: env.ollamaModel, messages: [], stream: false, keep_alive: "10m" }),
+  }).then(async response => {
+    await response.text();
+    if (!response.ok) throw new Error("Ollama warm-up failed");
+    lastLoad = Date.now();
+  }).finally(() => { loading = undefined; });
+  return loading;
+}
+
 export async function chatWithOllama(messages: ChatMessage[]): Promise<string> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 60_000);

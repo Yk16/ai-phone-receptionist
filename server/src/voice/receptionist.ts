@@ -83,13 +83,13 @@ Available actions:
 - {"type":"none"}
 - {"type":"create_customer","name":"...","phone":"...","email":null,"notes":null}
 - {"type":"check_availability","date":"YYYY-MM-DD","serviceId":"service id or null"}
-- {"type":"create_appointment","customerName":"...","customerPhone":"...","serviceId":"id or null","title":"...","startTime":"ISO-8601","endTime":"ISO-8601","description":null}
+- Booking is handled by the application. Ask for a specific date and time if needed.
 - {"type":"create_handoff","reason":"...","notes":"...","priority":"NORMAL"}
 
 Rules for actions:
 - To book: first ask for caller name and phone if missing. Then use check_availability for the requested date/service.
-- After check_availability, offer concrete available slots from the action result and ask the caller to choose one.
-- Before create_appointment, ensure you have caller name, phone, chosen slot, and an ISO-8601 startTime/endTime.
+- Use check_availability for availability questions. The server returns verified slots directly. Never promise to check later or invent openings. If no date is known, ask for one.
+- Never claim an appointment change. The application handles cancellation and rescheduling.
 - CRITICAL: Never say an appointment is confirmed or booked unless you actually returned a create_appointment action AND the SYSTEM ACTION RESULT confirms it. If you do not have an exact available ISO-8601 slot, ask the caller for the date/time instead of claiming success.
 - If the caller says "book 11 AM on 20th December", convert it to an explicit local date in ${ctx.timezone} and use ISO-8601 timestamps.
 - Use create_handoff when caller asks for a human, is upset, or request is outside scope.

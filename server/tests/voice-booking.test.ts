@@ -6,6 +6,10 @@ import {
   formatLocalSlot,
   getLocalTimeParts,
   isAvailabilityRequest,
+  isDateFollowUp,
+  refersToAvailability,
+  wantsAnotherDay,
+  addDays,
   isBookingRequest,
   matchSlotChoice,
   parseCallerDetails,
@@ -29,6 +33,32 @@ const availability: AvailabilityInfo = {
 };
 
 describe("voice booking intent parsing", () => {
+  it("resolves the closed Sunday and the next Monday in Kolkata", () => {
+    const saturday = new Date("2026-12-25T19:00:00Z");
+    const sunday = parseDateInText("tomorrow", saturday, tz)!;
+    expect(sunday).toBe("2026-12-27");
+    expect(addDays(sunday, 1)).toBe("2026-12-28");
+    expect(parseDateInText("What about Monday?", saturday, tz)).toBe("2026-12-28");
+    expect(parseDateInText("January 2nd, 2027", saturday, tz)).toBe("2027-01-02");
+    expect(parseDateInText("2nd January 2027", saturday, tz)).toBe("2027-01-02");
+    expect(addDays("2026-12-31", 1)).toBe("2027-01-01");
+  });
+
+  it("distinguishes follow-ups, time choices and availability promises", () => {
+    expect(isAvailabilityRequest("available or not")).toBe(true);
+    expect(parseTimeInText("2026-12-28 11 am")).toEqual({ hour: 11, minute: 0 });
+    expect(isAvailabilityRequest("the second slot")).toBe(false);
+    expect(isDateFollowUp("What about Monday?")).toBe(true);
+    expect(isDateFollowUp("28th December 2026")).toBe(true);
+    expect(wantsAnotherDay("Get another.", true)).toBe(true);
+    expect(wantsAnotherDay("Get another.", false)).toBe(false);
+    expect(wantsAnotherDay("Check another day", false)).toBe(true);
+    expect(refersToAvailability("Let me check availability for 28th December 2026.")).toBe(true);
+    expect(refersToAvailability("I will check availability for you.")).toBe(true);
+    expect(refersToAvailability("We have available slots at 3 pm.")).toBe(true);
+    expect(refersToAvailability("Our reception desk is on the left.")).toBe(false);
+  });
+
   it("parses natural-language dates in the business timezone", () => {
     expect(parseDateInText("book on 26 december", now, tz)).toBe("2026-12-26");
     expect(parseDateInText("book on December 26th", now, tz)).toBe("2026-12-26");

@@ -1,5 +1,4 @@
 ﻿import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { once } from "node:events";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -7,6 +6,7 @@ import readline from "node:readline";
 
 export interface TranscriptionResult {
   text: string;
+  rejected?: "too_short" | "quiet" | "uncertain" | "silence";
   language?: string;
 }
 
@@ -40,8 +40,8 @@ class JsonLineWorker {
     return process.env.PYTHON_BIN?.trim() || "python";
   }
 
-  private async ensureStarted(): Promise<void> {
-    if (this.child && !this.child.killed && this.ready) return this.ready;
+  async ensureStarted(): Promise<void> {
+    if (this.child && this.ready) return this.ready;
     this.ready = this.start();
     return this.ready;
   }
@@ -61,6 +61,7 @@ class JsonLineWorker {
     const rl = readline.createInterface({ input: child.stdout });
     this.rl = rl;
     rl.on("line", (line) => {
+      if (this.child !== child || child.killed) return;
       const msg = line.trim();
       if (!msg) return;
       let parsed: any;
@@ -75,7 +76,10 @@ class JsonLineWorker {
       pending.resolve(parsed);
     });
 
-    child.on("exit", (code, signal) => {
+    child.on("error", error => { this.stderrBuf = error.message; });
+    child.stdin.on("error", () => child.kill());
+    child.on("close", (code, signal) => {
+      if (this.child !== child) return;
       const err = new Error(`${this.name} worker exited (code=${code}, signal=${signal ?? "none"}): ${this.stderrBuf.trim().slice(-800)}`);
       while (this.pending.length) {
         const p = this.pending.shift()!;
@@ -101,36 +105,21 @@ class JsonLineWorker {
 
   private waitForNext(timeoutMs: number): Promise<any> {
     return new Promise((resolve, reject) => {
+      // Responses are FIFO. Restart on timeout so a late worker response
+      // can never be delivered to a different call.
+      const child = this.child;
       const timer = setTimeout(() => {
-        // remove this pending entry
-        const idx = this.pending.findIndex((p) => p.resolve === resolve);
-        if (idx >= 0) this.pending.splice(idx, 1);
-        reject(new Error(`${this.name} worker timed out after ${timeoutMs}ms`));
+        child?.kill();
+        reject(new Error(this.name + " worker timed out"));
       }, timeoutMs);
-      // Resolver wrapper so timeout can locate it.
-      const wrappedResolve = (v: any) => resolve(v);
-      const wrappedReject = (e: Error) => reject(e);
-      // Replace stored resolve/reject to the wrapped ones (same refs used above)
-      (timer as any).__resolve = wrappedResolve;
-      // push then fix refs
-      const entry: Pending = { resolve: wrappedResolve, reject: wrappedReject, timer };
-      this.pending.push(entry);
-      // patch timer removal logic by storing actual refs
-      (timer as any).entry = entry;
-      // override timeout handler to remove correct entry
-      clearTimeout(timer);
-      entry.timer = setTimeout(() => {
-        const idx = this.pending.indexOf(entry);
-        if (idx >= 0) this.pending.splice(idx, 1);
-        reject(new Error(`${this.name} worker timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      this.pending.push({ resolve, reject, timer });
     });
   }
 
   async request(payload: unknown, timeoutMs = 180_000): Promise<any> {
     await this.ensureStarted();
     const child = this.child;
-    if (!child || !child.stdin.writable) throw new Error(`${this.name} worker is not running`);
+    if (!child || child.killed || !child.stdin.writable) throw new Error(`${this.name} worker is not running`);
     const responsePromise = this.waitForNext(timeoutMs);
     child.stdin.write(JSON.stringify(payload) + "\n");
     return responsePromise;
@@ -146,6 +135,10 @@ const workerDir = () => path.join(process.cwd(), "src", "voice", "python");
 const sttWorker = new JsonLineWorker("stt", path.join(workerDir(), "stt_worker.py"));
 const ttsWorker = new JsonLineWorker("tts", path.join(workerDir(), "tts_worker.py"));
 
+export function warmTranscription() {
+  return sttWorker.ensureStarted();
+}
+
 export async function transcribeWav(wavBuffer: Buffer): Promise<TranscriptionResult> {
   const dir = tmpDir();
   await mkdir(dir, { recursive: true });
@@ -154,7 +147,7 @@ export async function transcribeWav(wavBuffer: Buffer): Promise<TranscriptionRes
   try {
     const result = await sttWorker.request({ path: inputPath }, 120_000);
     if (!result?.ok) throw new Error(result?.error || "STT failed");
-    return { text: String(result.text || "").trim(), language: result.language || undefined };
+    return { text: String(result.text || "").trim(), language: result.language, rejected: result.rejected };
   } finally {
     await rm(inputPath, { force: true }).catch(() => undefined);
   }

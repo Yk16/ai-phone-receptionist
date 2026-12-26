@@ -61,7 +61,7 @@ function pad(value: number): string {
   return String(value).padStart(2, "0");
 }
 
-function addDays(dateStr: string, days: number): string {
+export function addDays(dateStr: string, days: number): string {
   const [y = 1970, m = 1, d = 1] = dateStr.split("-").map(Number);
   const date = new Date(Date.UTC(y, m - 1, d + days));
   return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
@@ -98,8 +98,8 @@ export function formatLocalSlot(iso: string, timeZone: string): string {
 /** Strips phone numbers and dates so time regexes don't match their digits. */
 function stripNonTimeNumbers(text: string): string {
   return text
-    .replace(/\+?\d[\d\s-]{7,15}\d/g, " ")
     .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ")
+    .replace(/\+?\d[\d\s-]{7,15}\d/g, " ")
     .replace(new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?(?:${MONTH_NAMES})\\b`, "gi"), " ")
     .replace(new RegExp(`\\b(?:${MONTH_NAMES})\\s+\\d{1,2}(?:st|nd|rd|th)?\\b`, "gi"), " ");
 }
@@ -117,24 +117,24 @@ export function parseDateInText(
   const iso = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
   if (iso) return validDate(Number(iso[1]), Number(iso[2]), Number(iso[3]));
 
-  const dayFirst = text.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_NAMES})\\b`, "i"));
+  const today = getLocalDateString(now, timeZone);
+  const dayFirst = text.match(new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_NAMES})\\b(?:,?\\s+(\\d{4})\\b)?`, "i"));
   if (dayFirst) {
-    const year = Number(getLocalDateString(now, timeZone).split("-")[0] ?? 1970);
+    const year = Number(dayFirst[3] ?? today.slice(0, 4));
     return validDate(year, MONTHS[dayFirst[2]?.toLowerCase() ?? ""] ?? 0, Number(dayFirst[1]));
   }
 
-  const monthFirst = text.match(new RegExp(`\\b(${MONTH_NAMES})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b`, "i"));
+  const monthFirst = text.match(new RegExp(`\\b(${MONTH_NAMES})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?:,?\\s+(\\d{4})\\b)?`, "i"));
   if (monthFirst) {
-    const year = Number(getLocalDateString(now, timeZone).split("-")[0] ?? 1970);
+    const year = Number(monthFirst[3] ?? today.slice(0, 4));
     return validDate(year, MONTHS[monthFirst[1]?.toLowerCase() ?? ""] ?? 0, Number(monthFirst[2]));
   }
 
-  const today = getLocalDateString(now, timeZone);
   if (/\bday after tomorrow\b/i.test(text)) return addDays(today, 2);
   if (/\btomorrow\b/i.test(text)) return addDays(today, 1);
   if (/\btoday\b/i.test(text)) return today;
 
-  const weekday = text.match(new RegExp(`\\b(?:next|this|on)\\s+(${Object.keys(WEEKDAYS).join("|")})\\b`, "i"));
+  const weekday = text.match(new RegExp(`\\b(${Object.keys(WEEKDAYS).join("|")})\\b`, "i"));
   if (weekday) {
     const target = WEEKDAYS[weekday[1]?.toLowerCase() ?? ""];
     if (target !== undefined) {
@@ -171,7 +171,7 @@ export function parseCallerDetails(text: string, existing?: CallerDetails): Call
   let name = existing?.name ?? null;
   let phone = existing?.phone ?? null;
 
-  const phoneMatch = text.match(/(?:\+?\d[\d\s-]{7,15}\d)/);
+  const phoneMatch = text.replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ").match(/(?:\+?\d[\d\s-]{7,15}\d)/);
   if (phoneMatch) phone = phoneMatch[0].trim();
 
   const nameMatch = text.match(
@@ -189,7 +189,30 @@ export function parseCallerDetails(text: string, existing?: CallerDetails): Call
 
 /** True when the caller asks which slots are available on a given day. */
 export function isAvailabilityRequest(text: string): boolean {
-  return AVAILABILITY_VERBS.test(text) && /\b(when|what|which|any|do you have|are there|check|see|show|tell|list|slots?|available)\b/i.test(text);
+  if (/\b(first|second|third|fourth|fifth|[1-5](?:st|nd|rd|th)) slot\b/i.test(text) && !/\b(available|free|check)\b/i.test(text)) return false;
+  return /\b(availability|available|openings?|free slots?|any slots?|slots)\b/i.test(text) ||
+    (AVAILABILITY_VERBS.test(text) && /\b(when|what|which|any|do you have|are there|check|see|show|tell|list|is it|is there)\b/i.test(text));
+}
+
+export function wantsAnotherDay(text: string, inContext: boolean) {
+  return /\b(?:another|different|next|following)\s+(?:(?:available|open|working|business)\s+)?(?:day|date)\b/i.test(text)
+    || /\b(?:next|earliest|first) available(?: slot| appointment)?\b/i.test(text)
+    || (inContext && /^(?:(?:get|try|check|show me|find|give me) )?another(?: one)?[.!? ]*$/i.test(text));
+}
+
+export function refersToAvailability(text: string) {
+  return /\b(?:check|checking|look up|verify|find|confirm|search)\b.{0,65}\b(?:availab\w*|slots?|openings?|schedule|calendar|free times?)\b/i.test(text)
+    || /\b(?:let me|i['’]ll|i will|i am|i['’]m)\s+(?:just )?(?:check|checking|look into|look up|verify|verifying)\b/i.test(text)
+    || /\b(?:slots?|times?|appointments?|openings?)\b.{0,32}\b(?:unavailable|available|free|booked up)\b/i.test(text)
+    || /\b\d{1,2}(?::\d{2})?\s*(?:a\.?m|p\.?m)\.?\s+(?:is |looks )?(?:free|open|available|unavailable)\b/i.test(text)
+    || /\b(?:availab\w*|slots?|openings?)\b.{0,45}\b(?:check|checking|look up)\b/i.test(text)
+    || /\b(?:available slots?|slots? available|fully booked|no slots?|no availability|next opening|appointments? available|available (?:at|on|for|from)|availability (?:on|for))\b/i.test(text);
+}
+
+export function isDateFollowUp(text: string) {
+  return /\b(?:what about|how about|what if|instead|check|try)\b/i.test(text)
+    || new RegExp(`^(?:on )?(?:\\d{1,2}(?:st|nd|rd|th)? (?:of )?(?:${MONTH_NAMES})|(?:${MONTH_NAMES}) \\d{1,2}(?:st|nd|rd|th)?)(?:,? \\d{4})?[.!? ]*$`, "i").test(text)
+    || /^(?:on |next |this )?(?:today|tomorrow|day after tomorrow|(?:mon|tues|wednes|thurs|fri|satur|sun)day|\d{4}-\d{2}-\d{2})[.!? ]*$/i.test(text);
 }
 
 /** True when the caller clearly wants to book / confirm a slot. */
@@ -221,40 +244,17 @@ export function matchSlotChoice(text: string, availability: AvailabilityInfo | n
   const time = parseTimeInText(text);
   if (!time) return null;
 
-  let best: { index: number; slot: Slot; distance: number } | null = null;
-  for (let index = 0; index < slots.length; index += 1) {
-    const slot = slots[index]!;
-    const parts = getLocalTimeParts(slot.startTime, availability.timezone);
-    if (!parts) continue;
-    let distance: number;
-    // If the caller said "11:30" require minutes to match; "11 am" can match 11:00 or 11:30.
-    if (time.minute !== 0) {
-      if (parts.minute !== time.minute) continue;
-      distance = Math.abs(parts.hour - time.hour) * 60;
-    } else {
-      distance = Math.abs(parts.hour * 60 + parts.minute - time.hour * 60);
-    }
-    if (distance > 30) continue;
-    if (!best || distance < best.distance) best = { index, slot, distance };
-  }
-
-  return best;
+  return findSlotForTime(availability, time);
 }
 
 /** Finds the available slot that best matches a wall-clock time in the business timezone. */
 export function findSlotForTime(availability: AvailabilityInfo, time: ParsedTime): SlotChoice | null {
   const slots = availability.slots.filter((s) => s.available !== false);
-  let best: { index: number; slot: Slot; distance: number } | null = null;
-  for (let index = 0; index < slots.length; index += 1) {
-    const slot = slots[index]!;
+  const index = slots.findIndex(slot => {
     const parts = getLocalTimeParts(slot.startTime, availability.timezone);
-    if (!parts) continue;
-    if (time.minute !== 0 && parts.minute !== time.minute) continue;
-    const distance = Math.abs(parts.hour * 60 + parts.minute - (time.hour * 60 + time.minute));
-    if (distance > 30) continue;
-    if (!best || distance < best.distance) best = { index, slot, distance };
-  }
-  return best;
+    return parts?.hour === time.hour && parts.minute === time.minute;
+  });
+  return index < 0 ? null : { index, slot: slots[index]! };
 }
 
 export function getLocalTimeParts(iso: string, timeZone: string): ParsedTime | null {

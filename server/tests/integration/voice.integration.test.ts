@@ -1,0 +1,187 @@
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { WebSocket } from "ws";
+import { expect, it, vi } from "vitest";
+import { prisma } from "../../src/config/database.js";
+import { register } from "../../src/services/auth.service.js";
+import { attachVoiceWebSocket } from "../../src/voice/wsVoice.js";
+import { addDays, formatFriendlyDate, parseDateInText } from "../../src/voice/bookingIntent.js";
+
+vi.mock("../../src/voice/voiceRuntime.js", () => ({
+  warmTranscription: async () => {},
+  synthesizeSpeech: async () => { throw new Error("offline"); },
+  transcribeWav: async (wav: Buffer) => {
+    if (wav.length < 1024) throw new Error("offline");
+    if (wav[44] === 1) return { text: "Yeah, we did that. We did that. Ah!" };
+    if (wav[44] === 2) return { text: "Don't forget to subscribe, like, comment and comment!" };
+    if (wav[44] === 3) return { text: "yes", rejected: "uncertain" };
+    return { text: "book a consultation next Monday" };
+  },
+}));
+vi.mock("../../src/voice/ollama.js", () => ({
+  warmOllama: async () => {},
+  chatWithOllama: async (history: { content: string }[]) => {
+    if (history.at(-1)?.content === "offline") throw new Error("Ollama unavailable");
+    if (history.at(-1)?.content === "Ladies, come on.") {
+      return "Let me check availability for 28th December 2026.";
+    }
+    if (history.at(-1)?.content === "Look into it.") {
+      return JSON.stringify({ reply: "I'll check.", action: { type: "check_availability", date: "2001-01-01" } });
+    }
+    return '{"reply":"Your appointment is confirmed.","action":{"type":"none"}}';
+  },
+}));
+
+it("streams a turn, books a service and confirms changes only after successful writes", async () => {
+  const { business, tokens } = await register({
+    email: randomUUID() + "@example.com", password: randomUUID(),
+    timezone: "Asia/Kolkata", businessName: "Voice integration", ownerName: "Owner",
+  });
+  const where = { businessId: business.id };
+  const server = createServer();
+  const wss = attachVoiceWebSocket(server);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing test port");
+  const ws = new WebSocket("ws://127.0.0.1:" + address.port + "/ws/voice?token=" + tokens.accessToken);
+  const replies: string[] = [];
+  const statuses: string[] = [];
+  ws.on("message", raw => {
+    const msg = JSON.parse(String(raw));
+    if (msg.type === "assistant_text" || msg.type === "error") replies.push(msg.text ?? msg.message);
+    if (msg.type === "status") statuses.push(msg.status);
+  });
+  const send = (event: object) => ws.send(JSON.stringify(event));
+  async function reply(text?: string) {
+    if (text) send({ type: "user_text", text });
+    await vi.waitFor(() => expect(replies.length).toBeGreaterThan(0), { timeout: 3500 });
+    return replies.shift()!;
+  }
+  try {
+    await once(ws, "open");
+    await prisma.service.createMany({ data: [
+      { ...where, name: "General Consultation", durationMinutes: 45 },
+      { ...where, name: "Quick Consultation", durationMinutes: 15 },
+    ] });
+    send({ type: "start" });
+    await reply();
+    send({ type: "audio", data: "AA==" });
+    expect(await reply()).toContain("Transcription unavailable");
+    expect(await reply("offline")).toContain("assistant is offline");
+    expect(await reply("available or not")).toContain("Which date");
+    const sunday = parseDateInText("next Sunday")!;
+    const monday = addDays(sunday, 1);
+    const alternative = await reply("next Sunday");
+    expect(alternative).toContain("closed on " + formatFriendlyDate(sunday));
+    expect(alternative).toContain(formatFriendlyDate(monday));
+    expect(alternative).toContain("9:00");
+    expect(statuses).toContain("checking_availability");
+    const checks = await prisma.conversationMessage.findMany({
+      where: { callSession: where, role: "SYSTEM", content: { startsWith: "Action check_availability result:" } },
+      orderBy: { timestamp: "asc" },
+    });
+    expect(checks).toHaveLength(2);
+    expect(checks[0]?.content).toContain(sunday);
+    expect(checks[1]?.content).toContain(formatFriendlyDate(monday));
+    for (const prompt of ["available or not", "Ladies, come on.", "Look into it."]) {
+      const response = await reply(prompt);
+      expect(response).toContain("Yes, ");
+      expect(response).toContain(formatFriendlyDate(monday));
+      expect(response).toContain("9:00");
+      expect(response).not.toMatch(/check availability/i);
+    }
+    expect(await reply("Is 11 am available?")).toContain("11:00");
+    expect(await prisma.appointment.count({ where })).toBe(0);
+    expect(await reply("check another day")).toContain(formatFriendlyDate(addDays(monday, 1)));
+    expect(await reply("What about Monday?")).toContain(formatFriendlyDate(parseDateInText("next Monday")!));
+    expect(await reply("Get another.")).toContain(formatFriendlyDate(addDays(parseDateInText("next Monday")!, 1)));
+    expect(await reply("no thanks")).toContain("Okay");
+    expect(await reply("I want to book an appointment.")).toContain("What date");
+    expect(await reply("I want to seek an appointment.")).toContain("What date");
+    const callerCount = () => prisma.conversationMessage.count({ where: { role: "USER", callSession: where } });
+    const before = await callerCount();
+    for (const sample of [1, 2]) {
+      send({ type: "audio", data: Buffer.alloc(1024, sample).toString("base64") });
+      expect(await reply()).toContain("repeat");
+    }
+    expect(await callerCount()).toBe(before);
+    expect(await reply("next Monday")).toMatch(/9:00/i);
+    expect(await reply("cancel my appointment")).toContain("requested help");
+    expect(await prisma.handoffRequest.count({ where })).toBe(1);
+    send({ type: "interrupt" });
+    send({ type: "audio_start", turn: 1, seq: 0 });
+    send({ type: "audio_chunk", turn: 1, seq: 0, data: Buffer.alloc(1024).toString("base64") });
+    send({ type: "audio_end", turn: 1, seq: 1 });
+    expect(await reply()).toContain("Which service");
+    expect(await reply("General Consultation")).toMatch(/9:00/i);
+    expect(await reply("available or not")).toContain("9:45");
+    expect(await reply("Is 9 am available?")).toContain("Would you like to book");
+    expect(await reply("yes")).toContain("phone");
+    expect(await reply("is my appointment booked?")).toMatch(/haven't booked/);
+    expect(await prisma.appointment.count({ where })).toBe(0);
+    expect(await reply("my name is Mira and phone is 1234567890")).toContain("confirmed");
+    const original = await prisma.appointment.findFirstOrThrow({ where });
+    expect(original.title).toBe("General Consultation");
+    expect(original.startTime.toISOString()).toBe(parseDateInText("next Monday") + "T03:30:00.000Z");
+    expect(+original.endTime - +original.startTime).toBe(45 * 60000);
+    const refreshed = await reply("check General Consultation next Monday");
+    expect(refreshed).not.toContain("9:00");
+    expect(refreshed).toContain("9:45");
+    expect(await reply("reschedule to 9:45 am")).toContain("yes or no");
+    const conflict = await prisma.appointment.create({ data: { ...where, customerId: original.customerId,
+      title: "Conflict", startTime: original.endTime, endTime: new Date(+original.endTime + 900000), status: "CONFIRMED" } });
+    expect(await reply("yes")).toContain("couldn't");
+    expect((await prisma.appointment.findUniqueOrThrow({ where: { id: original.id } })).startTime).toEqual(original.startTime);
+    await prisma.appointment.delete({ where: { id: conflict.id } });
+    expect(await reply("reschedule to 9:45 am")).toContain("yes or no");
+    expect(await reply("yes")).toMatch(/Rescheduled/);
+    expect(await reply("yes")).toContain("no pending");
+    expect(await reply("is my appointment booked?")).toMatch(/9:45/);
+    expect(await reply("cancel my appointment")).toContain("yes or no");
+    send({ type: "audio", data: Buffer.alloc(1024, 3).toString("base64") });
+    expect(await reply()).toContain("repeat");
+    expect((await prisma.appointment.findFirstOrThrow({ where })).status).toBe("RESCHEDULED");
+    expect(await reply("no")).toContain("No changes");
+    expect((await prisma.appointment.findFirstOrThrow({ where })).status).toBe("RESCHEDULED");
+    await reply("cancel my appointment");
+    expect(await reply("yes")).toContain("Cancelled");
+    expect(await prisma.appointment.count({ where: { ...where, status: "CANCELLED" } })).toBe(1);
+    // One appointment fills the entire business day. The next offer must
+    // advance to Tuesday, without carrying the caller's selected time over.
+    const block = await prisma.appointment.create({ data: {
+      ...where, customerId: original.customerId, title: "All day",
+      startTime: new Date(monday + "T09:00:00+05:30"), endTime: new Date(monday + "T18:00:00+05:30"),
+      status: "CONFIRMED",
+    } });
+    const fullDay = await reply("book 11 am on " + monday);
+    expect(fullDay).toContain("no openings on " + formatFriendlyDate(monday));
+    expect(fullDay).toContain(formatFriendlyDate(addDays(monday, 1)));
+    expect(await prisma.appointment.count({ where })).toBe(2);
+    await prisma.appointment.delete({ where: { id: block.id } });
+    expect(await reply("check availability " + addDays(monday, 45))).toContain("choose a date");
+    await prisma.businessHour.updateMany({ where, data: { isClosed: true } });
+    const closed = await reply("check availability " + monday);
+    expect(closed).toContain("no openings through " + formatFriendlyDate(addDays(monday, 7)));
+    expect(closed).not.toContain("Available slots");
+    expect(await prisma.conversationMessage.count({
+      where: { role: "ASSISTANT", callSession: where, content: { contains: "Let me check" } },
+    })).toBe(0);
+    expect(statuses).toContain("tts_unavailable");
+    send({ type: "end" });
+    await once(ws, "close");
+    const call = await prisma.callSession.findFirstOrThrow({ where });
+    expect(call.status).toBe("COMPLETED");
+    expect(await prisma.conversationMessage.count({ where: { callSessionId: call.id,
+      role: "SYSTEM", content: { startsWith: "Action create_appointment result:" } } })).toBe(1);
+  } finally {
+    ws.terminate();
+    wss.close();
+    server.close();
+    await prisma.appointment.deleteMany({ where });
+    await prisma.customer.deleteMany({ where });
+    await prisma.user.deleteMany({ where });
+    await prisma.business.delete({ where: { id: business.id } });
+  }
+});
