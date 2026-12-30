@@ -12,6 +12,7 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "server/**",
+    "public/voice-assets/**",
     "next-env.d.ts",
   ]),
 ]);

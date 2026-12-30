@@ -143,7 +143,7 @@ export async function getAvailability(businessId: string, query: { date: string;
 
   let durationMinutes = business.settings?.appointmentDuration ?? 30;
   if (query.serviceId) {
-    const service = await prisma.service.findFirst({ where: { id: query.serviceId, businessId } });
+    const service = await prisma.service.findFirst({ where: { id: query.serviceId, businessId, isActive: true } });
     if (!service) throw ApiError.badRequest("Service not found for this business");
     durationMinutes = service.durationMinutes;
   }
@@ -193,4 +193,18 @@ export async function getAvailability(businessId: string, query: { date: string;
   }
 
   return { date: query.date, timezone: business.timezone, closed: false, durationMinutes, bufferMinutes: buffer, slots };
+}
+
+/** Apply the exact change read back to the caller, unless another writer got there first. */
+export async function changeVoiceAppointment(
+  businessId: string, customerId: string, id: string, updatedAt: Date,
+  slot: { startTime: string; endTime: string } | null,
+) {
+  return prisma.appointment.update({
+    where: { id, businessId, customerId, updatedAt, startTime: { gt: new Date() },
+      status: { in: ["CONFIRMED", "RESCHEDULED"] } },
+    data: slot ? {
+      startTime: new Date(slot.startTime), endTime: new Date(slot.endTime), status: "RESCHEDULED",
+    } : { status: "CANCELLED" },
+  });
 }

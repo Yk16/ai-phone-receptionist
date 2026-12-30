@@ -8,10 +8,13 @@ This repository contains two applications:
 | App | Path | Stack | Dev URL |
 | --- | --- | --- | --- |
 | Web dashboard | `src/` | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS 4 | http://localhost:3000 |
-| REST API | `server/` | Node.js, Express 5, TypeScript, Zod, Pino | http://localhost:4000 |
+| REST API and voice WebSocket | `server/` | Node.js, Express 5, TypeScript, Prisma 7, ws | http://localhost:4000 |
 
-Each app has its own `package.json` and `node_modules`, so backend tooling can never
-break the Next.js build (and vice versa).
+**Current status** — Phases 1 through 5 and the 5B refinement are implemented. The receptionist takes browser
+calls with manual or [hands-free controls](docs/phase-5b.md). Live telephone calls are scheduled for Phase 6.
+
+Each app has its own `package.json` and `node_modules`. For a fresh checkout,
+follow the setup below in order. Keep both development servers running.
 
 ## Repository structure
 
@@ -24,6 +27,7 @@ ai-phone-receptionist/
 │   │   ├── config/             # Validated env + Prisma client singleton
 │   │   ├── controllers/        # Thin HTTP request handlers
 │   │   ├── services/           # Business logic (reusable by AI tools)
+│   │   ├── voice/              # WebSocket, booking logic, Ollama and Python workers
 │   │   ├── routes/             # Express routers
 │   │   ├── middleware/         # Logging, validation, 404, error handler
 │   │   ├── utils/              # ApiError, response helpers, logger
@@ -47,32 +51,57 @@ ai-phone-receptionist/
 
 ## Prerequisites
 
-- Node.js 20.11+ (developed on Node 24)
+- Node.js 24
 - npm 10+
 - Docker Desktop
 - PowerShell on Windows
 
-## 1. Run the frontend
+- Python and Ollama for local voice calls
+
+## 1. Prepare the local environment
+
+Start Docker Desktop first. These commands preserve existing environment files.
+
+```powershell
+Set-Location C:\project\ai-phone-receptionist
+if (!(Test-Path .env.local)) { Copy-Item .env.example .env.local }
+if (!(Test-Path server\.env)) { Copy-Item server\.env.example server\.env }
+npm ci
+npm --prefix server ci
+docker compose up -d
+docker compose ps
+```
+
+Once PostgreSQL is healthy, apply the checked-in migrations and seed Demo Clinic.
+The seed does not create a user. Register through the dashboard for your own workspace.
+
+```powershell
+npm --prefix server run db:generate
+npm --prefix server run db:migrate:deploy
+npm --prefix server run db:seed
+```
+
+For voice, start Ollama and install the models and Python packages. The speech
+workers may download additional files on first use. If using a virtual environment,
+set `PYTHON_BIN` in `server/.env` to its Python executable.
+
+```powershell
+ollama pull qwen3.5:2b
+python -m pip install faster-whisper kokoro soundfile numpy
+```
+
+## 2. Run the frontend and backend
 
 From the repository root:
 
 ```powershell
-npm install      
 npm run dev      # http://localhost:3000
 ```
 
-## 2. Run the backend
+In a second PowerShell terminal, start the API with automatic reload.
 
 ```powershell
-cd server
-Copy-Item .env.example .env   # first time only
-npm install
-npm run dev                   # http://localhost:4000, auto-restarts on save
-```
-
-Or from the repository root, without changing directory:
-
-```powershell
+Set-Location C:\project\ai-phone-receptionist
 npm run dev:server
 ```
 
@@ -80,6 +109,7 @@ Quick verification:
 
 ```powershell
 curl.exe http://localhost:4000/api/health
+curl.exe http://localhost:4000/api/health/ready
 ```
 
 Expected:
@@ -117,7 +147,7 @@ Expected:
 ```powershell
 docker compose up -d      # start PostgreSQL and Redis in the background
 docker compose ps         # check their health
-docker compose down       # stop them (named volumes keep the data)
+# After development, run docker compose down to stop both services.
 ```
 
 Local development defaults (override with shell variables or a root `.env`):
@@ -148,18 +178,6 @@ Prisma is self-contained in `server/`:
 | `server/prisma/seed.ts` | Idempotent demo business, hours, services, FAQs |
 | `server/prisma.config.ts` | Schema/migration/seed paths and `DATABASE_URL` |
 | `server/src/config/database.ts` | One shared `PrismaClient` with the `pg` driver adapter |
-
-First-time setup:
-
-```powershell
-cd server
-Copy-Item .env.example .env
-npm install
-docker compose up -d          # from the repo root
-npm run db:migrate            # create/apply migrations
-npm run db:seed               # demo data (safe to run repeatedly)
-npm run dev
-```
 
 The schema covers: `Business`, `BusinessSettings`, `BusinessHour`, `User`,
 `Customer`, `Service`, `Faq`, `Appointment`, `CallSession`,
@@ -200,17 +218,83 @@ Never commit `.env`. `.env.example` is the documented template and is safe to co
 
 ## API conventions
 
-- All endpoints live under `/api`.
+- REST endpoints live under `/api`. Browser calls use `/ws/voice`.
 - Success responses: `{ "success": true, "message": "...", "data": {...}, "meta": {...} }`
 - Errors: `{ "success": false, "message": "...", "error": { "code": "...", "details": ... }, "requestId": "..." }`
 - Every response includes an `x-request-id` header; include it when reporting an issue.
 
-Implemented so far:
+### Health checks
 
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/health` | Public liveness probe (no dependencies) |
 | `GET` | `/api/health/ready` | Readiness probe: `200` when PostgreSQL is reachable, `503` otherwise |
+
+### Dashboard and voice
+
+| REST path | Purpose |
+| --- | --- |
+| `/api/auth` | Registration, login, session refresh, logout and current user |
+| `/api/business` | Profile, settings, hours, services and FAQs |
+| `/api/customers`, `/api/appointments` | Customer records, availability, bookings and cancellations |
+| `/api/calls`, `/api/handoffs` | Sessions, transcripts and handoff requests |
+| `GET /api/dashboard/summary` | Business metrics |
+| `GET /api/voice/status` | Authenticated Ollama check and speech provider names. Test the workers with a microphone turn. |
+
+## Try a browser call
+
+1. Open [the dashboard](http://localhost:3000) and register or sign in. Use
+   `localhost` consistently for cookie authentication. Check the business hours,
+   timezone and FAQs in Settings.
+2. Open **Receptionist** and select **Start call**. Wait for the greeting.
+   Type a question about opening hours, then try **Speak** and **Stop & send**.
+   Faster-Whisper transcribes the recording, Ollama handles general questions
+   and Kokoro reads the reply aloud.
+3. In a test workspace, ask for availability on a future open day. Choose an
+   offered time and provide a test name and phone number. This creates real
+   records. The booking flow checks availability and saves the appointment
+   before confirming it. Name a configured service to use its duration. Without a service, the business default applies.
+4. End the call. Check **Customers**, **Appointments** and the **Calls**
+   transcript. Cancel the test appointment from the dashboard when finished.
+
+Calls persist across dashboard navigation. Refreshing the tab closes the call.
+If speech fails, try typed input and check the API terminal for worker errors.
+The default models are `qwen3.5:2b`, `small.en` and voice `af_heart`. Override
+them with `OLLAMA_MODEL`, `WHISPER_MODEL` and `KOKORO_VOICE` in `server/.env`.
+
+### Hands-free calls (Phase 5B)
+
+Run `npm ci` after pulling the changes. The dev and build scripts copy Silero v5,
+its audio worklet and ONNX Runtime from npm into `public/voice-assets/`.
+These generated files are ignored by Git. No external inference service is needed.
+
+During a call, select **Enable hands-free** and allow microphone access. Speak,
+pause briefly to submit, and speak again to interrupt playback. Use headphones
+to limit echo. The mic stays active while navigating the dashboard. Select
+**Stop hands-free** or **End call** to release it. At 60 seconds of continuous
+speech the current turn is submitted and hands-free switches off.
+
+For an accuracy check, select **Keep the latest hands-free clip in this tab
+for review** before speaking. Select **Stop hands-free** to play back the
+last submitted clip, including one rejected by the speech filter. Uncheck
+the option or end the call to discard it. Review is off by default.
+
+Try “Book a General Consultation next Monday” with a matching active service.
+To change a booking made during this call, say “Reschedule to 11 am” or
+“Cancel my appointment”. Review the date and time and say “yes” to apply
+the change. Only a single active booking from this call is eligible.
+Other requests create a handoff for staff verification.
+
+### Availability follow-ups (Phase 5B.2)
+
+Ask for an appointment on a closed day. The receptionist checks up to seven
+days ahead within the booking window and offers the first date with openings.
+“Available or not?” refreshes the date just offered. “Check another day”
+starts from the following date. “Is 11 am available?” checks the exact time
+and asks whether you want to book it. You can see each lookup in **Calls**
+as a system action in the transcript.
+
+See the [Phase 5B test report](docs/phase-5b.md) for the PowerShell verification commands and measured latency.
 
 ## Roadmap
 
@@ -218,9 +302,10 @@ Implemented so far:
 | --- | --- | --- |
 | 1 | Backend foundation (Express, TypeScript, config, logging, errors, health) | ✅ Complete |
 | 2 | PostgreSQL + Prisma schema and migrations | ✅ Complete |
-| 3 | REST APIs (auth, customers, appointments, calls, handoffs, dashboard) | ⏳ |
-| 4 | Dashboard frontend connected to the API | ⏳ |
-| 5 | AI voice pipeline (Ollama, Faster-Whisper, Kokoro, Silero VAD) | ⏳ |
-| 6 | LiveKit browser audio | ⏳ |
-| 7 | Google Calendar, notifications, human handoff | ⏳ |
-| 8 | Testing, security hardening, deployment | ⏳ |
+| 3 | Tenant-scoped REST APIs, availability, booking and handoffs | ✅ Complete |
+| 4 | Dashboard connected to the API | ✅ Complete |
+| 5 | Browser WebSocket calls, local speech, booking and transcripts | ✅ Complete |
+| [5B](docs/phase-5b.md) | Hands-free turns, streaming, interruptions, recovery and voice appointment changes | Implemented |
+| 6 | LiveKit browser audio and telephony | Planned |
+| 7 | Google Calendar, notifications and human handoff workflow | Planned |
+| 8 | Full testing, security hardening and deployment | Planned |

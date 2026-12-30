@@ -1,4 +1,4 @@
-import { Router } from "express";
+﻿import { Router } from "express";
 import { healthRouter } from "./health.routes.js";
 import { authRouter } from "./auth.routes.js";
 import { businessRouter } from "./business.routes.js";
@@ -7,6 +7,7 @@ import { appointmentRouter } from "./appointment.routes.js";
 import { callRouter } from "./call.routes.js";
 import { handoffRouter } from "./handoff.routes.js";
 import { dashboardRouter } from "./dashboard.routes.js";
+import { voiceRouter } from "./voice.routes.js";
 
 /**
  * Central API router.
@@ -23,3 +24,4 @@ apiRouter.use("/appointments", appointmentRouter);
 apiRouter.use("/calls", callRouter);
 apiRouter.use("/handoffs", handoffRouter);
 apiRouter.use("/dashboard", dashboardRouter);
+apiRouter.use("/voice", voiceRouter);
