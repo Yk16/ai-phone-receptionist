@@ -456,9 +456,7 @@ async function handleUserText(state: SessionState, text: string) {
     if (state.confirmedAppointments.length && /\b(is|was|did|have)\b.*\b(booked|confirmed|book|confirm)\b/i.test(content)) {
       return await sendAssistantReply(state, confirmedSummary(state));
     }
-    const details = parseCallerDetails(content, { name: state.callerName, phone: state.callerPhone } as CallerDetails);
-    state.callerName = details.name;
-    state.callerPhone = details.phone;
+    const details = parseCallerDetails(content);
 
     const now = new Date();
     let date = parseDateInText(content, now, state.businessTimezone);
@@ -470,6 +468,12 @@ async function handleUserText(state: SessionState, text: string) {
       (!!time && /\b(is|are)\b.*\b(free|open|possible)\b/i.test(content)) ||
       (followUp && !!time && !/\b(book|reserve|schedule)\b/i.test(content));
     const askingBooking = isBookingRequest(content);
+    if (state.confirmedAppointments.length && !state.pendingDate && !state.awaitingDate &&
+        !askingBooking && !askingAvailability && !date && !time && repeatsCallerDetails(state, details)) {
+      return await sendAssistantReply(state, confirmedSummary(state));
+    }
+    state.callerName = details.name ?? state.callerName;
+    state.callerPhone = details.phone ?? state.callerPhone;
     const followingDatePrompt = state.awaitingDate;
     state.awaitingDate = false;
     if (another && !date) {
@@ -517,9 +521,15 @@ async function handleUserText(state: SessionState, text: string) {
       return;
     }
 
-    if (state.pendingSlot && (details.name || details.phone) && !date && !time && !askingAvailability) {
-      await handleDeterministicBooking(state, state.pendingDate ?? state.lastAvailability?.date ?? getLocalDateString(now, state.businessTimezone), state.pendingSlot);
-      return;
+    if (state.pendingSlot && !date && !time && !askingAvailability) {
+      if (details.name || details.phone) {
+        const selectedDate = state.pendingDate ?? getLocalDateString(new Date(state.pendingSlot.startTime), state.businessTimezone);
+        return await handleDeterministicBooking(state, selectedDate, state.pendingSlot);
+      }
+      if (/\b(?:already (?:said|gave|told)|my (?:name|phone|number))\b/i.test(content)) {
+        const prompt = askForMissingDetails(state);
+        if (prompt) return await sendAssistantReply(state, prompt);
+      }
     }
 
     if (date && (askingBooking || followingDatePrompt || state.pendingServiceId)) {
@@ -594,13 +604,28 @@ function confirmedSummary(state: SessionState) {
     " at " + formatLocalSlot(booking.startTime, tz)).join(", ") + ".";
 }
 
+function repeatsCallerDetails(state: SessionState, details: CallerDetails) {
+  if (!details.phone || !details.name) return false;
+  const digits = (phone: string) => phone.replace(/\D/g, "");
+  const normalized = (name: string) => name.toLowerCase().replace(/\s/g, "");
+  return digits(details.phone) === digits(state.callerPhone ?? "") &&
+    normalized(details.name) === normalized(state.callerName ?? "");
+}
+
+function askForMissingDetails(state: SessionState) {
+  if (!state.callerName && !state.callerPhone) return "May I have your name and phone number?";
+  if (!state.callerName) return "I have your phone number. What name should I use for the booking?";
+  if (!state.callerPhone) return "I have your name. May I have your phone number?";
+  return "";
+}
+
 /** Blocks any claim that an appointment was booked when no booking exists in this call. */
 function guardConfirmationClaim(reply: string, state: SessionState): string {
   if (/\b(cancelled|canceled|rescheduled|moved)\b/i.test(reply)) return "I cannot verify that change. Please ask a team member to check.";
   if (!claimsBookingConfirmation(reply)) return reply;
   if (state.confirmedAppointments.length > 0 && !state.pendingSlot) return confirmedSummary(state);
   if (state.pendingSlot && state.lastAvailability) {
-    return `I haven't booked it yet. You chose ${formatLocalSlot(state.pendingSlot.startTime, state.businessTimezone)} on ${formatFriendlyDate(state.lastAvailability.date)}. May I have your name and phone number?`;
+    return `I haven't booked it yet. You chose ${formatLocalSlot(state.pendingSlot.startTime, state.businessTimezone)} on ${formatFriendlyDate(state.lastAvailability.date)}. ${askForMissingDetails(state)}`.trim();
   }
   if (state.lastAvailability && state.lastAvailability.slots.some((s) => s.available !== false)) {
     return `I haven't booked an appointment yet. Which time would you like on ${formatFriendlyDate(state.lastAvailability.date)}?`;
@@ -717,7 +742,7 @@ async function handleDeterministicBooking(state: SessionState, date: string, slo
   if (!state.callerName || !state.callerPhone) {
     state.pendingSlot = slot;
     state.pendingDate = date;
-    await sendAssistantReply(state, `I can book ${slotLabel} on ${dateLabel}. May I have your name and phone number?`);
+    await sendAssistantReply(state, `I can book ${slotLabel} on ${dateLabel}. ${askForMissingDetails(state)}`);
     return;
   }
 

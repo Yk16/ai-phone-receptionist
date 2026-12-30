@@ -16,6 +16,7 @@ vi.mock("../../src/voice/voiceRuntime.js", () => ({
     if (wav[44] === 1) return { text: "Yeah, we did that. We did that. Ah!" };
     if (wav[44] === 2) return { text: "Don't forget to subscribe, like, comment and comment!" };
     if (wav[44] === 3) return { text: "yes", rejected: "uncertain" };
+    if (wav[44] === 4) return { text: "My name is test 001 and my phone number is 123-654-1230." };
     return { text: "book a consultation next Monday" };
   },
 }));
@@ -33,7 +34,13 @@ vi.mock("../../src/voice/ollama.js", () => ({
   },
 }));
 
-it("streams a turn, books a service and confirms changes only after successful writes", async () => {
+async function withVoiceCall(run: (context: {
+  where: { businessId: string };
+  ws: WebSocket;
+  send: (event: object) => void;
+  reply: (text?: string) => Promise<string>;
+  statuses: string[];
+}) => Promise<void>) {
   const { business, tokens } = await register({
     email: randomUUID() + "@example.com", password: randomUUID(),
     timezone: "Asia/Kolkata", businessName: "Voice integration", ownerName: "Owner",
@@ -61,6 +68,56 @@ it("streams a turn, books a service and confirms changes only after successful w
   }
   try {
     await once(ws, "open");
+    await run({ where, ws, send, reply, statuses });
+  } finally {
+    ws.terminate();
+    wss.close();
+    server.close();
+    await prisma.appointment.deleteMany({ where });
+    await prisma.customer.deleteMany({ where });
+    await prisma.user.deleteMany({ where });
+    await prisma.business.delete({ where: { id: business.id } });
+  }
+}
+
+it.each(["typed", "spoken", "phone first", "name first"])(
+  "books noon exactly once with numbered caller names (%s)",
+  mode => withVoiceCall(async ({ where, ws, send, reply }) => {
+    send({ type: "start" });
+    await reply();
+    const day = parseDateInText("next Thursday")!;
+    expect(await reply("I want an appointment on " + day + " at 12 PM.")).toContain("name and phone number");
+    const text = "My name is test 001 and my phone number is 123-654-1230.";
+    let confirmation: string;
+    if (mode === "spoken") {
+      send({ type: "audio", data: Buffer.alloc(1024, 4).toString("base64") });
+      confirmation = await reply();
+    } else if (mode === "phone first") {
+      expect(await reply("My phone number is 123-654-1230.")).toContain("What name");
+      expect(await reply("I already told my name and phone number to you.")).toContain("I have your phone number");
+      expect(await prisma.appointment.count({ where })).toBe(0);
+      confirmation = await reply("My name is test 001.");
+    } else if (mode === "name first") {
+      expect(await reply("My name is test 001.")).toContain("May I have your phone number?");
+      expect(await prisma.appointment.count({ where })).toBe(0);
+      confirmation = await reply("123-654-1230");
+    } else {
+      confirmation = await reply(text);
+    }
+    expect(confirmation).toMatch(/confirmed for 12:00.*under test 001/i);
+    expect(await reply(text.replace("test 001", "test001"))).toMatch(/confirmed in this call.*12:00/i);
+    send({ type: "end" });
+    await once(ws, "close");
+    expect(await prisma.customer.count({ where })).toBe(1);
+    expect(await prisma.appointment.findMany({ where, include: { customer: true } })).toMatchObject([{
+      status: "CONFIRMED", startTime: new Date(day + "T12:00:00+05:30"),
+      customer: { name: "test 001", phone: "123-654-1230" },
+    }]);
+  }),
+);
+
+it("streams a turn, books a service and confirms changes only after successful writes", () =>
+  withVoiceCall(async ({ where, ws, send, reply, statuses }) => {
     await prisma.service.createMany({ data: [
       { ...where, name: "General Consultation", durationMinutes: 45 },
       { ...where, name: "Quick Consultation", durationMinutes: 15 },
@@ -175,13 +232,4 @@ it("streams a turn, books a service and confirms changes only after successful w
     expect(call.status).toBe("COMPLETED");
     expect(await prisma.conversationMessage.count({ where: { callSessionId: call.id,
       role: "SYSTEM", content: { startsWith: "Action create_appointment result:" } } })).toBe(1);
-  } finally {
-    ws.terminate();
-    wss.close();
-    server.close();
-    await prisma.appointment.deleteMany({ where });
-    await prisma.customer.deleteMany({ where });
-    await prisma.user.deleteMany({ where });
-    await prisma.business.delete({ where: { id: business.id } });
-  }
-});
+  }));

@@ -74,6 +74,7 @@ describe("voice booking intent parsing", () => {
     expect(parseTimeInText("2 pm")).toEqual({ hour: 14, minute: 0 });
     expect(parseTimeInText("my name is testuser and phone number is 1234567890 at 11 am")).toEqual({ hour: 11, minute: 0 });
     expect(parseTimeInText("call 1234567890")).toBeNull();
+    expect(parseTimeInText("I am available 12")).toEqual({ hour: 12, minute: 0 });
   });
 
   it("extracts caller name and phone", () => {
@@ -85,6 +86,23 @@ describe("voice booking intent parsing", () => {
       name: "testuser",
       phone: "9876543210",
     });
+  });
+
+  it.each(["test001", "test 001", "Test 01", "Test 0 0 1", "Anand", "José 02"])(
+    "keeps %s as the caller name without changing the selected time",
+    name => {
+      const text = `My name is ${name} and my phone number is 123-654-1230.`;
+      expect(parseCallerDetails(text)).toEqual({ name, phone: "123-654-1230" });
+      expect(parseTimeInText(text)).toBeNull();
+      expect(parseTimeInText(`My name is ${name} at 12 pm`)).toEqual({ hour: 12, minute: 0 });
+    },
+  );
+
+  it("keeps the phone across turns and separates it from a name", () => {
+    const first = parseCallerDetails("My phone number is 123-654-1230.");
+    expect(parseCallerDetails("I am calling for an appointment", first)).toEqual(first);
+    expect(parseCallerDetails("My name is test 001.", first)).toEqual({ name: "test 001", phone: "123-654-1230" });
+    expect(parseCallerDetails("My name is Mira 123-654-1230")).toEqual({ name: "Mira", phone: "123-654-1230" });
   });
 
   it("matches slot choices against real availability", () => {

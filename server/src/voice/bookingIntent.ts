@@ -95,11 +95,22 @@ export function formatLocalSlot(iso: string, timeZone: string): string {
   }).format(date);
 }
 
-/** Strips phone numbers and dates so time regexes don't match their digits. */
+const PHONE = /\+?\d[\d\s-]{7,15}\d/g;
+
+/** Stop at a whole connecting word so a name like "Anand" stays intact. */
+function matchCallerName(text: string) {
+  const match = text.match(
+    /\b(?:my name is|name is|i am|i['’]m|this is|caller is)\s+(\p{L}[\p{L}\p{M}\d .’'-]{0,49}?)(?=\s*(?:[,!.?]|\b(?:and|my|phone|number|for|to|on|at|today|tomorrow)\b|\b\d{1,2}\s*(?:am|pm)\b|$))/iu,
+  );
+  if (!match?.[1] || /\b(appointment|booking|calling|caller|user|available|book|free)\b/i.test(match[1])) return null;
+  return match;
+}
+
+/** A numeric name suffix, phone or date must not select a different slot. */
 function stripNonTimeNumbers(text: string): string {
-  return text
-    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ")
-    .replace(/\+?\d[\d\s-]{7,15}\d/g, " ")
+  const cleaned = text.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ",").replace(PHONE, ",");
+  const name = matchCallerName(cleaned);
+  return (name ? cleaned.replace(name[0], " ") : cleaned)
     .replace(new RegExp(`\\b\\d{1,2}(?:st|nd|rd|th)?\\s+(?:of\\s+)?(?:${MONTH_NAMES})\\b`, "gi"), " ")
     .replace(new RegExp(`\\b(?:${MONTH_NAMES})\\s+\\d{1,2}(?:st|nd|rd|th)?\\b`, "gi"), " ");
 }
@@ -168,23 +179,10 @@ export function parseTimeInText(text: string): ParsedTime | null {
 }
 
 export function parseCallerDetails(text: string, existing?: CallerDetails): CallerDetails {
-  let name = existing?.name ?? null;
-  let phone = existing?.phone ?? null;
-
-  const phoneMatch = text.replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ").match(/(?:\+?\d[\d\s-]{7,15}\d)/);
-  if (phoneMatch) phone = phoneMatch[0].trim();
-
-  const nameMatch = text.match(
-    /(?:my name is|name is|i am|i'm|this is|caller is)\s+([A-Za-z][A-Za-z .'-]{0,49}?)(?=\s*(?:,|\.|and\b|my\b|phone\b|number\b|for\b|to\b|on\b|at\b|$))/i,
-  );
-  if (nameMatch) {
-    const candidate = (nameMatch[1] ?? "").trim().replace(/\s+/g, " ");
-    if (!/\b(appointment|booking|calling|caller|user|test|available|book)\b/i.test(candidate)) {
-      name = candidate;
-    }
-  }
-
-  return { name, phone };
+  const withoutDates = text.replace(/\b\d{4}-\d{2}-\d{2}\b/g, ",");
+  const phone = withoutDates.match(PHONE)?.[0];
+  const name = matchCallerName(withoutDates.replace(PHONE, ","))?.[1]?.trim().replace(/\s+/g, " ");
+  return { name: name ?? existing?.name ?? null, phone: phone ?? existing?.phone ?? null };
 }
 
 /** True when the caller asks which slots are available on a given day. */
