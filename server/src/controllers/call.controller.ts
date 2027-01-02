@@ -20,6 +20,11 @@ export const get = asyncHandler(async (req, res) => {
 export const update = asyncHandler(async (req, res) => {
   sendSuccess(res, { message: "Call session updated", data: await svc.updateCall(bid(req), id(req), req.body) });
 });
+export const end = asyncHandler(async (req, res) => {
+  if (!req.auth) throw ApiError.unauthorized();
+  const data = await svc.requestCallEnd(req.auth.businessId, id(req), req.auth.id);
+  sendSuccess(res, { statusCode: 202, message: "Call end requested", data });
+});
 export const appendMessage = asyncHandler(async (req, res) => {
   sendSuccess(res, { statusCode: 201, message: "Message added", data: await svc.appendMessage(bid(req), id(req), req.body) });
 });

@@ -134,6 +134,10 @@ export interface Appointment {
 }
 
 export interface CallSession {
+  live?: boolean;
+  voiceHeartbeatAt?: string | null;
+  endRequestedAt?: string | null;
+  endReason?: string | null;
   id: string;
   businessId: string;
   customerId: string | null;
@@ -197,6 +201,7 @@ export interface Availability {
 }
 
 export interface PaginationMeta {
+  liveCount?: number;
   page: number;
   pageSize: number;
   total: number;

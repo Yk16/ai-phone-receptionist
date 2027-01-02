@@ -286,6 +286,11 @@ model CallSession {
   sessionId       String      @unique // LiveKit/WebRTC room or browser session id
   channel         CallChannel @default(BROWSER)
   status          CallStatus  @default(INITIATED)
+  // Set only by the voice worker. Older/imported history has no live controls.
+  voiceHeartbeatAt DateTime?  @db.Timestamptz(3)
+  endRequestedAt   DateTime?  @db.Timestamptz(3)
+  endRequestedBy   String?
+  endReason        String?
   startedAt       DateTime    @default(now()) @db.Timestamptz(3)
   endedAt         DateTime?   @db.Timestamptz(3)
   durationSeconds Int?
@@ -301,6 +306,7 @@ model CallSession {
   handoffRequests HandoffRequest[]
 
   @@index([businessId, startedAt])
+  @@index([status, voiceHeartbeatAt])
   @@index([businessId, status])
   @@index([customerId])
 }

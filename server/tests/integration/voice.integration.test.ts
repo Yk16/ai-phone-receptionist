@@ -6,6 +6,7 @@ import { expect, it, vi } from "vitest";
 import { prisma } from "../../src/config/database.js";
 import { register } from "../../src/services/auth.service.js";
 import { attachVoiceWebSocket } from "../../src/voice/wsVoice.js";
+import { openPhoneSession, openVoiceSession, type VoiceEvent } from "../../src/voice/voiceSession.js";
 import { addDays, formatFriendlyDate, parseDateInText } from "../../src/voice/bookingIntent.js";
 
 vi.mock("../../src/voice/voiceRuntime.js", () => ({
@@ -80,6 +81,116 @@ async function withVoiceCall(run: (context: {
   }
 }
 
+it("expires a half-open socket, keeps a silent caller connected and finalizes on shutdown", async () => {
+  const { business, tokens } = await register({
+    email: randomUUID() + "@example.com", password: randomUUID(),
+    timezone: "Asia/Kolkata", businessName: "Connection test", ownerName: "Owner",
+  });
+  const server = createServer();
+  const wss = attachVoiceWebSocket(server, 500);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing test port");
+  const url = "ws://127.0.0.1:" + address.port + "/ws/voice?token=" + tokens.accessToken;
+  const silent = new WebSocket(url);
+  const lost = new WebSocket(url, { autoPong: false });
+  const where = { businessId: business.id };
+  try {
+    const closed = once(lost, "close");
+    await Promise.all([silent, lost].map(async socket => {
+      await once(socket, "open");
+      const ready = once(socket, "message");
+      socket.send(JSON.stringify({ type: "start" }));
+      const [payload] = await ready;
+      expect(JSON.parse(String(payload)).type).toBe("ready");
+    }));
+    await closed;
+    expect(silent.readyState).toBe(WebSocket.OPEN);
+    await vi.waitFor(async () => {
+      expect(await prisma.callSession.count({ where: { ...where, status: "ABANDONED", endReason: "Connection lost" } })).toBe(1);
+    });
+    await wss.shutdown();
+    expect(await prisma.callSession.count({ where: { ...where, status: "COMPLETED", endReason: "Server shutdown" } })).toBe(1);
+    expect(await prisma.callSession.count({ where: { ...where, endedAt: null } })).toBe(0);
+  } finally {
+    silent.terminate();
+    lost.terminate();
+    wss.close();
+    server.close();
+    await prisma.user.deleteMany({ where });
+    await prisma.business.delete({ where: { id: business.id } });
+  }
+});
+
+it("saves inbound SIP as a phone call and collects booking details from the caller", async () => {
+  const { business } = await register({
+    email: randomUUID() + "@example.com", password: randomUUID(),
+    timezone: "Asia/Kolkata", businessName: "SIP test", ownerName: "Owner",
+  });
+  const where = { businessId: business.id };
+  const roomName = "phone-1001-" + randomUUID();
+  const output = { send: vi.fn(), play: vi.fn(), close: vi.fn() };
+  try {
+    const session = await openPhoneSession({ ...where, roomName, extension: "1001", trunkId: "ST_test" }, output);
+    session.text("Book an appointment next Monday at 12 pm");
+    await vi.waitFor(() => expect(output.send).toHaveBeenCalledWith({
+      type: "assistant_text", text: expect.stringContaining("name and phone number"),
+    }));
+    session.audio(Buffer.alloc(1024, 4));
+    await vi.waitFor(() => expect(output.send).toHaveBeenCalledWith({
+      type: "assistant_text", text: expect.stringContaining("confirmed"),
+    }));
+    await session.end("Caller disconnected");
+    expect(await prisma.callSession.findMany({ where })).toMatchObject([{
+      sessionId: roomName, channel: "PHONE", status: "COMPLETED",
+      metadata: { source: "livekit-sip", extension: "1001", trunkId: "ST_test" },
+    }]);
+    expect(await prisma.appointment.count({ where: { ...where, status: "CONFIRMED" } })).toBe(1);
+  } finally {
+    await prisma.appointment.deleteMany({ where });
+    await prisma.customer.deleteMany({ where });
+    await prisma.user.deleteMany({ where });
+    await prisma.business.delete({ where: { id: business.id } });
+  }
+});
+
+it("rechecks the LiveKit owner and persists a single call across interrupted speech", async () => {
+  const { business, user } = await register({
+    email: randomUUID() + "@example.com", password: randomUUID(),
+    timezone: "Asia/Kolkata", businessName: "Room test", ownerName: "Owner",
+  });
+  const where = { businessId: business.id };
+  const roomName = "voice-" + business.id + "-" + randomUUID();
+  const events: VoiceEvent[] = [];
+  const output = { send: (event: VoiceEvent) => events.push(event), play: vi.fn(), clear: vi.fn(), close: vi.fn() };
+  try {
+    await expect(openVoiceSession({ userId: user.id, businessId: "another", roomName }, output)).rejects.toThrow("Unauthorized");
+    expect(await prisma.callSession.count({ where })).toBe(0);
+    const session = await openVoiceSession({ userId: user.id, ...where, roomName }, output);
+    expect(events[0]).toMatchObject({ type: "ready", sessionId: roomName });
+    session.interrupt();
+    expect(output.clear).toHaveBeenCalledOnce();
+    session.audio(Buffer.alloc(1024, 2)); // filtered speech
+    session.text("Book an appointment next Monday at 12 pm");
+    session.audio(Buffer.alloc(1024, 4)); // numbered name and formatted phone
+    await vi.waitFor(() => expect(events.some(e => e.type === "assistant_text" && e.text.includes("confirmed"))).toBe(true));
+    await session.end("Caller disconnected");
+    await session.end("Duplicate disconnect");
+    expect(output.close).toHaveBeenCalledOnce();
+    expect(await prisma.callSession.findMany({ where })).toMatchObject([{
+      sessionId: roomName, channel: "BROWSER", status: "COMPLETED", metadata: { source: "livekit" },
+    }]);
+    expect(await prisma.conversationMessage.count({ where: { role: "USER", callSession: where } })).toBe(2);
+    expect(await prisma.appointment.count({ where: { ...where, status: "CONFIRMED" } })).toBe(1);
+  } finally {
+    await prisma.appointment.deleteMany({ where });
+    await prisma.customer.deleteMany({ where });
+    await prisma.user.deleteMany({ where });
+    await prisma.business.delete({ where: { id: business.id } });
+  }
+});
+
 it.each(["typed", "spoken", "phone first", "name first"])(
   "books noon exactly once with numbered caller names (%s)",
   mode => withVoiceCall(async ({ where, ws, send, reply }) => {
@@ -127,6 +238,7 @@ it("streams a turn, books a service and confirms changes only after successful w
     send({ type: "audio", data: "AA==" });
     expect(await reply()).toContain("Transcription unavailable");
     expect(await reply("offline")).toContain("assistant is offline");
+    expect(await reply("What is the name of your business?")).toBe("You've reached Voice integration.");
     expect(await reply("available or not")).toContain("Which date");
     const sunday = parseDateInText("next Sunday")!;
     const monday = addDays(sunday, 1);

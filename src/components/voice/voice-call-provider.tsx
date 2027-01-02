@@ -2,29 +2,42 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { listen, Playback } from "./hands-free";
-import { api } from "@/lib/api";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { api, apiRequest } from "@/lib/api";
+import { useAuth } from "@/providers/auth-provider";
+import { joinLiveKit, type LiveControls, type RoomTicket, type VoiceEvent } from "./livekit-call";
 
+export type CallMode = "websocket" | "livekit";
+type CallPhase = "idle" | "connecting" | "connected" | "reconnecting" | "ended";
+type Health = "disabled" | "unavailable" | "ready" | "unknown";
 export type VoiceMsg = { role: "assistant" | "user" | "system"; text: string };
 
-type ServerEvent =
-  | { type: "ready"; callSessionId: string; sessionId: string; businessName: string; greeting: string }
-  | { type: "assistant_text"; text: string }
-  | { type: "user_text"; text: string }
-  | { type: "assistant_audio"; audioBase64: string; mime: string }
-  | { type: "status"; status: string }
-  | { type: "error"; message: string }
-  | { type: "ended"; summary?: string | null }
-  | { type: "interrupted" }
-  | { type: "pong" };
+type ServerEvent = VoiceEvent | { type: "assistant_audio"; audioBase64: string; mime: string } | { type: "pong" };
 
 export type VoiceStatusInfo = {
-  mode?: string;
+  livekit?: Health;
+  livekitAgent?: Health;
+  sipAgent?: Health;
   ollama?: { ok: boolean; model: string; error?: string };
   stt?: { provider?: string };
   tts?: { provider?: string };
-} | null;
+};
 
 type VoiceCallContextValue = {
+  mode: CallMode;
+  phase: CallPhase;
+  inCall: boolean;
+  selectMode: (mode: CallMode) => void;
+  startedAt: number | null;
+  endedAt: number | null;
+  micMuted: boolean;
+  micPending: boolean;
+  toggleMic: () => void;
+  blocked: boolean;
+  resumeAudio: () => void;
+  refreshStatus: () => void;
+  checking: boolean;
+  statusFailed: boolean;
   reviewEnabled: boolean;
   toggleReview: (enabled: boolean) => void;
   reviewClip: Blob | null;
@@ -35,7 +48,7 @@ type VoiceCallContextValue = {
   messages: VoiceMsg[];
   error: string | null;
   callId: string | null;
-  voiceStatus: VoiceStatusInfo;
+  voiceStatus: VoiceStatusInfo | undefined;
   isRecording: boolean;
   recordSeconds: number;
   connect: () => void;
@@ -129,12 +142,33 @@ function encodeWav(samples: Int16Array, sampleRate: number): ArrayBuffer {
 }
 
 export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
-  const [connected, setConnected] = useState(false);
+  const { user } = useAuth();
+  const queryClient = useQueryClient();
+  const { data: voiceStatus, refetch: refreshStatus, isFetching: checking, isError: statusFailed } = useQuery({
+    queryKey: ["voice-status", user?.businessId],
+    enabled: !!user,
+    queryFn: async () => (await api.get<VoiceStatusInfo>("/voice/status")).data,
+    refetchInterval: 30_000,
+    retry: false,
+  });
+  const [selection, setSelection] = useState<CallMode | null>(null);
+  const mode = selection ?? (voiceStatus?.livekit === "ready" && voiceStatus.livekitAgent === "ready" ? "livekit" : "websocket");
+  const [phase, setPhase] = useState<CallPhase>("idle");
+  const connected = phase === "connected";
+  const inCall = connected || phase === "connecting" || phase === "reconnecting";
+  const active = useRef<AbortController | null>(null);
+  const live = useRef<LiveControls | null>(null);
+  const [micReady, setMicReady] = useState(false);
+  const [micPending, setMicPending] = useState(false);
+  const [micMuted, setMicMuted] = useState(false);
+  const [blocked, setBlocked] = useState(false);
+  const [speaker, setSpeaker] = useState<"caller" | "agent" | null>(null);
+  const [startedAt, setStartedAt] = useState<number | null>(null);
+  const [endedAt, setEndedAt] = useState<number | null>(null);
   const [busyStatus, setBusyStatus] = useState<string>("idle");
   const [messages, setMessages] = useState<VoiceMsg[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [callId, setCallId] = useState<string | null>(null);
-  const [voiceStatus, setVoiceStatus] = useState<VoiceStatusInfo>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
 
@@ -208,12 +242,6 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
     }).catch(e => fail("Hands-free unavailable. Check mic permissions or type. " + e.message));
   }, [interrupt, player, stopListening]);
 
-  useEffect(() => {
-    api.get<{ mode?: string; ollama?: { ok: boolean; model: string; error?: string }; stt?: { provider?: string }; tts?: { provider?: string } }>("/voice/status")
-      .then((r) => setVoiceStatus(r.data))
-      .catch(() => undefined);
-  }, []);
-
   const append = useCallback((m: VoiceMsg) => setMessages((prev) => [...prev, m]), []);
 
   const cleanupRecording = useCallback(() => {
@@ -234,22 +262,56 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
     setRecordSeconds(0);
   }, []);
 
+  const finish = useCallback((issue?: string) => {
+    const attempt = active.current;
+    if (!attempt) return;
+    active.current = null;
+    attempt.abort();
+    live.current = null;
+    const ws = wsRef.current;
+    wsRef.current = null;
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "end" }));
+    ws?.close();
+    toggleReview(false);
+    stopListening();
+    player.stop();
+    cleanupRecording();
+    setMicReady(false);
+    setMicMuted(false);
+    setMicPending(false);
+    setBlocked(false);
+    setSpeaker(null);
+    setPhase("ended");
+    setEndedAt(Date.now());
+    setError(issue ?? null);
+    for (const key of ["calls", "appointments", "customers", "handoffs", "dashboard"]) {
+      void queryClient.invalidateQueries({ queryKey: [key] });
+    }
+  }, [cleanupRecording, player, queryClient, stopListening, toggleReview]);
+
+  const disconnect = useCallback(() => finish(), [finish]);
+
   const connect = useCallback(() => {
-    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) return;
+    if (active.current) return;
+    const attempt = new AbortController();
+    const { signal } = attempt;
+    active.current = attempt;
+    setSelection(mode);
+    setMessages([]);
+    setCallId(null);
+    setStartedAt(null);
+    setEndedAt(null);
     setError(null);
     muted.current = 0;
-    setBusyStatus("connecting");
-    const ws = new WebSocket(wsUrl());
-    wsRef.current = ws;
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: "start" }));
-    };
-    ws.onmessage = (ev) => {
-      if (wsRef.current !== ws) return;
-      let msg: ServerEvent;
-      try { msg = JSON.parse(String(ev.data)) as ServerEvent; } catch { return; }
+    setPhase("connecting");
+    setBusyStatus("Connecting");
+
+    const fail = (reason: string) => { if (!signal.aborted) finish(reason); };
+    function receive(msg: ServerEvent) {
+      if (signal.aborted) return;
       if (msg.type === "ready") {
-        setConnected(true);
+        setPhase("connected");
+        setStartedAt(Date.now());
         setBusyStatus("idle");
         setCallId(msg.callSessionId);
         append({ role: "system", text: `Connected to ${msg.businessName}.` });
@@ -270,39 +332,69 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
         setBusyStatus("idle");
         setError(msg.message);
       } else if (msg.type === "ended") {
-        setConnected(false);
-        setBusyStatus("ended");
-        append({ role: "system", text: msg.summary ? `Call ended. Summary: ${msg.summary}` : "Call ended." });
+        append({ role: "system", text: msg.summary ? `Call ended. ${msg.summary}` : "Call ended." });
+        finish();
       }
-    };
-    ws.onclose = (event) => {
-      if (wsRef.current !== ws) return;
-      toggleReview(false);
-      stopListening();
-      cleanupRecording();
-      player.stop();
-      if (!event.wasClean) setError("Call disconnected. Check the API and sign in again before restarting.");
-      setConnected(false);
-      setBusyStatus((s) => (s === "ended" ? s : "idle"));
-      if (wsRef.current === ws) wsRef.current = null;
-    };
-    ws.onerror = () => { setError("WebSocket connection failed. Is the backend running?"); };
-  }, [append, cleanupRecording, player, stopListening, toggleReview]);
-
-  const disconnect = useCallback(() => {
-    toggleReview(false);
-    stopListening();
-    player.stop();
-    cleanupRecording();
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "end" }));
     }
-    ws?.close();
-    wsRef.current = null;
-    setConnected(false);
-    setBusyStatus("ended");
-  }, [cleanupRecording, player, stopListening, toggleReview]);
+
+    if (mode === "livekit") {
+      void joinLiveKit(signal, async () => {
+        const result = await apiRequest<RoomTicket>("/voice/livekit/token", { method: "POST", signal });
+        return result.data;
+      }, {
+        event: receive,
+        status: setBusyStatus,
+        failed: fail,
+        controls: controls => { live.current = controls; setMicReady(true); },
+        blocked: setBlocked,
+        speaker: setSpeaker,
+        reconnecting: (value, ready) => {
+          setPhase(value ? "reconnecting" : ready ? "connected" : "connecting");
+          if (!value) setBusyStatus(ready ? "idle" : "Waiting for receptionist");
+        },
+      }).catch(() => fail("LiveKit could not start. Please try WebSocket."));
+      return;
+    }
+
+    const ws = new WebSocket(wsUrl());
+    wsRef.current = ws;
+    ws.onopen = () => {
+      if (!signal.aborted) ws.send(JSON.stringify({ type: "start" }));
+    };
+    ws.onmessage = ev => {
+      let msg: ServerEvent;
+      try { msg = JSON.parse(String(ev.data)) as ServerEvent; } catch { return; }
+      receive(msg);
+    };
+    ws.onclose = event => {
+      if (!signal.aborted) finish(event.wasClean ? undefined : "Call disconnected. Check the API and sign in again.");
+    };
+    ws.onerror = () => fail("WebSocket connection failed. Check the backend.");
+  }, [append, finish, mode, player]);
+
+  const toggleMic = useCallback(async () => {
+    const controls = live.current;
+    if (!controls || micPending) return;
+    setMicPending(true);
+    try {
+      await controls.setMuted(!micMuted);
+      if (live.current !== controls) return;
+      setMicMuted(!micMuted);
+      setSpeaker(null);
+      setError(null);
+    } catch {
+      if (live.current === controls) finish("The microphone could not be changed. Check device permissions.");
+    } finally {
+      if (live.current === controls) setMicPending(false);
+    }
+  }, [finish, micMuted, micPending]);
+
+  const resumeAudio = useCallback(() => {
+    const controls = live.current;
+    void controls?.resume().catch(() => {
+      if (live.current === controls) setError("Allow audio playback in the browser and try again.");
+    });
+  }, []);
 
   const sendText = useCallback((text: string) => {
     const content = text.trim();
@@ -313,14 +405,15 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
 
   const sendRecordedBlob = useCallback(async (blob: Blob) => {
     if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    const socket = wsRef.current;
     try {
       setBusyStatus("processing");
-      const socket = wsRef.current;
       const b64 = await blobToWavBase64(blob);
       if (socket !== wsRef.current) return;
       if (!b64) throw new Error("Recorded audio was empty");
       wsRef.current.send(JSON.stringify({ type: "audio", data: b64, mime: "audio/wav" }));
     } catch (e) {
+      if (socket !== wsRef.current) return;
       setError(e instanceof Error ? e.message : "Failed to process recording");
       setBusyStatus("idle");
     }
@@ -377,6 +470,7 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
         }
       }, 60_000);
     } catch (e) {
+      if (socket !== wsRef.current) return;
       cleanupRecording();
       setError(e instanceof Error ? e.message : "Microphone permission/error");
       setBusyStatus("idle");
@@ -413,42 +507,41 @@ export function VoiceCallProvider({ children }: { children: React.ReactNode }) {
 
   const clearError = useCallback(() => setError(null), []);
 
-  // Clean up only when provider unmounts (leaving dashboard), not on page navigation.
+  const selectMode = useCallback((next: CallMode) => {
+    if (active.current) return;
+    setSelection(next);
+    setError(null);
+  }, []);
+
+  // Keep calls across dashboard navigation. Release on logout, a page exit
+  // (including the back/forward cache), or a change of account.
   useEffect(() => {
+    window.addEventListener("pagehide", disconnect);
     return () => {
-      stopListening();
-      player.stop();
-      cleanupRecording();
-      const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        try { ws.send(JSON.stringify({ type: "end" })); } catch {}
-      }
-      try { ws?.close(); } catch {}
-      wsRef.current = null;
+      window.removeEventListener("pagehide", disconnect);
+      disconnect();
     };
-  }, [cleanupRecording, player, stopListening]);
+  }, [disconnect, user?.id]);
+
+  const activity = phase === "reconnecting" ? "Reconnecting"
+    : speaker === "agent" ? "Receptionist speaking"
+    : speaker === "caller" && !micMuted ? "You’re speaking"
+    : loadingMic ? "Starting microphone" : detecting || isRecording ? "Recording" : playing ? "Receptionist speaking"
+    : busyStatus !== "idle" ? busyStatus
+    : mode === "livekit" ? (micMuted ? "Microphone muted" : "Listening")
+    : handsFree ? "Listening" : "Ready";
 
   const value = useMemo<VoiceCallContextValue>(() => ({
-    reviewEnabled, toggleReview, reviewClip,
-    connected,
-    handsFree,
-    toggleHandsFree,
-    busyStatus: loadingMic ? "starting microphone" : detecting || isRecording ? "recording" : playing ? "speaking" :
-      handsFree && busyStatus === "idle" ? "listening" : busyStatus,
-    messages,
-    error,
-    callId,
-    voiceStatus,
-    isRecording,
-    recordSeconds,
-    connect,
-    disconnect,
-    sendText,
-    startRecording,
-    stopRecordingAndSend,
-    cancelRecording,
-    clearError,
-  }), [reviewEnabled, toggleReview, reviewClip, connected, handsFree, toggleHandsFree, detecting, playing, loadingMic, busyStatus, messages, error, callId, voiceStatus, isRecording, recordSeconds, connect, disconnect, sendText, startRecording, stopRecordingAndSend, cancelRecording, clearError]);
+    mode, phase, inCall, selectMode, startedAt, endedAt, micMuted, micPending: micPending || !micReady,
+    toggleMic, blocked, resumeAudio, refreshStatus, checking, statusFailed,
+    reviewEnabled, toggleReview, reviewClip, connected, handsFree, toggleHandsFree,
+    busyStatus: activity, messages, error, callId, voiceStatus, isRecording, recordSeconds,
+    connect, disconnect, sendText, startRecording, stopRecordingAndSend, cancelRecording, clearError,
+  }), [mode, phase, inCall, selectMode, startedAt, endedAt, micMuted, micPending, micReady,
+    toggleMic, blocked, resumeAudio, refreshStatus, checking, statusFailed,
+    reviewEnabled, toggleReview, reviewClip, connected, handsFree, toggleHandsFree, activity,
+    messages, error, callId, voiceStatus, isRecording, recordSeconds, connect, disconnect, sendText,
+    startRecording, stopRecordingAndSend, cancelRecording, clearError]);
 
   return <VoiceCallContext.Provider value={value}>{children}</VoiceCallContext.Provider>;
 }

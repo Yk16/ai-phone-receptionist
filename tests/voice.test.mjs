@@ -1,6 +1,27 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { listen, pcmFrame, Playback } from "../src/components/voice/hands-free.ts";
+import { decodeAgentEvent, formatDuration } from "../src/components/voice/livekit-call.ts";
+
+test("LiveKit accepts only valid transcript events on the agent's own topic", () => {
+  const message = { type: "assistant_text", text: "Welcome" };
+  const bytes = Buffer.from(JSON.stringify(message));
+  const agent = "receptionist";
+  assert.deepEqual(decodeAgentEvent(bytes, agent, agent), message);
+  assert.equal(decodeAgentEvent(bytes, "other", agent), undefined);
+  assert.equal(decodeAgentEvent(bytes, agent, "caller"), undefined);
+  assert.equal(decodeAgentEvent(bytes, agent), undefined);
+  for (const input of ["bad JSON", '{"type":"ready"}', '{"type":"assistant_audio"}', '{"type":"status","status":42}']) {
+    assert.equal(decodeAgentEvent(Buffer.from(input), agent, agent), undefined);
+  }
+});
+
+test("call duration keeps leading zeros and rolls over to hours", () => {
+  assert.equal(formatDuration(0), "00:00");
+  assert.equal(formatDuration(61), "01:01");
+  assert.equal(formatDuration(3599), "59:59");
+  assert.equal(formatDuration(3601), "01:00:01");
+});
 
 test("encodes signed, clipped little-endian PCM", () => {
   assert.deepEqual([...Buffer.from(pcmFrame(Float32Array.of(-2, 0, 2)), "base64")], [0, 128, 0, 0, 255, 127]);
