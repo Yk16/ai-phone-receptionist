@@ -40,6 +40,10 @@ class JsonLineWorker {
     return process.env.PYTHON_BIN?.trim() || "python";
   }
 
+  stop() {
+    this.child?.kill();
+  }
+
   async ensureStarted(): Promise<void> {
     if (this.child && this.ready) return this.ready;
     this.ready = this.start();
@@ -135,8 +139,19 @@ const workerDir = () => path.join(process.cwd(), "src", "voice", "python");
 const sttWorker = new JsonLineWorker("stt", path.join(workerDir(), "stt_worker.py"));
 const ttsWorker = new JsonLineWorker("tts", path.join(workerDir(), "tts_worker.py"));
 
+// LiveKit runs one isolated child process per job. Release its two Python
+// children when the job finishes, including during an interrupted response.
+export function stopSpeechWorkers() {
+  sttWorker.stop();
+  ttsWorker.stop();
+}
+
 export function warmTranscription() {
   return sttWorker.ensureStarted();
+}
+
+export function warmSynthesis() {
+  return ttsWorker.ensureStarted();
 }
 
 export async function transcribeWav(wavBuffer: Buffer): Promise<TranscriptionResult> {
@@ -157,7 +172,12 @@ export async function synthesizeSpeech(text: string): Promise<SynthesisResult> {
   const dir = tmpDir();
   await mkdir(dir, { recursive: true });
   const outputPath = path.join(dir, `out-${randomUUID()}.wav`);
-  const result = await ttsWorker.request({ text, out: outputPath }, 180_000);
-  if (!result?.ok) throw new Error(result?.error || "TTS failed");
-  return { wavPath: String(result.path || outputPath) };
+  try {
+    const result = await ttsWorker.request({ text, out: outputPath }, 180_000);
+    if (!result?.ok) throw new Error(result?.error || "TTS failed");
+    return { wavPath: String(result.path || outputPath) };
+  } catch (error) {
+    await rm(outputPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }

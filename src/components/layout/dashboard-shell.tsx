@@ -6,6 +6,7 @@ import { LogOut, Menu } from "lucide-react";
 import { useAuth } from "@/providers/auth-provider";
 import { initials } from "@/lib/format";
 import { Sidebar } from "./sidebar";
+import { DashboardCallBar } from "@/components/voice/call-controls";
 import { Spinner } from "@/components/ui/feedback";
 
 export function DashboardShell({ children }: { children: React.ReactNode }) {
@@ -83,6 +84,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
             </button>
           </div>
         </header>
+        <DashboardCallBar />
 
         <main className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 lg:px-8">
           {children}

@@ -26,6 +26,8 @@ export const appendMessageSchema = z.object({
 });
 
 export const listCallsQuerySchema = paginationQuerySchema.extend({
+  live: z.enum(["true", "false"]).optional(),
+  search: z.string().trim().min(1).max(100).optional(),
   status: z.enum(["INITIATED", "IN_PROGRESS", "COMPLETED", "FAILED", "ABANDONED"]).optional(),
   channel: z.enum(["BROWSER", "PHONE", "WHATSAPP"]).optional(),
 });

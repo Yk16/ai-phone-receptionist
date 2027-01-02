@@ -4,6 +4,8 @@ import { connectDatabase, disconnectDatabase } from "./config/database.js";
 import { env } from "./config/env.js";
 import { logger } from "./utils/logger.js";
 import { attachVoiceWebSocket } from "./voice/wsVoice.js";
+import { expireLostCalls } from "./voice/callLifecycle.js";
+import { stopSpeechWorkers } from "./voice/voiceRuntime.js";
 
 /**
  * Server entrypoint.
@@ -14,9 +16,13 @@ import { attachVoiceWebSocket } from "./voice/wsVoice.js";
  */
 const app = createApp();
 let server: Server | undefined;
+let voice: ReturnType<typeof attachVoiceWebSocket> | undefined;
 
 async function start(): Promise<void> {
   await connectDatabase();
+  const sweep = () => void expireLostCalls().catch(() => logger.warn("Could not check for lost voice calls"));
+  sweep();
+  setInterval(sweep, 30_000).unref();
 
   server = app.listen(env.port, env.host, () => {
     logger.info(
@@ -31,7 +37,7 @@ async function start(): Promise<void> {
   });
 
   // Phase 5: browser voice WebSocket (auth via cookie/JWT).
-  attachVoiceWebSocket(server);
+  voice = attachVoiceWebSocket(server);
 }
 
 async function shutdown(signal: NodeJS.Signals): Promise<void> {
@@ -51,6 +57,7 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
   }, 10_000);
   forceExit.unref();
 
+  const stopping = voice?.shutdown();
   server.close((error) => {
     void (async () => {
       if (error) {
@@ -59,6 +66,8 @@ async function shutdown(signal: NodeJS.Signals): Promise<void> {
       }
 
       try {
+        await stopping;
+        stopSpeechWorkers();
         await disconnectDatabase();
       } catch (dbError) {
         logger.error({ err: dbError }, "Error while disconnecting database");

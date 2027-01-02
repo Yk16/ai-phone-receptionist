@@ -70,7 +70,7 @@ export async function chatWithOllama(messages: ChatMessage[]): Promise<string> {
 
 export async function checkOllama(): Promise<{ ok: boolean; model: string; error?: string }> {
   try {
-    const res = await fetch(`${env.ollamaBaseUrl}/api/tags`);
+    const res = await fetch(`${env.ollamaBaseUrl}/api/tags`, { signal: AbortSignal.timeout(3000) });
     if (!res.ok) throw new Error(`status ${res.status}`);
     const data = (await res.json()) as { models?: Array<{ name?: string; model?: string }> };
     const models = data.models ?? [];
